@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "node",
+      "args": [
+        "--no-warnings=ExperimentalWarning",
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs"
+      ],
+      "tools": {
+        "board_read": {
+          "eager": true
+        },
+        "board_post": {
+          "eager": true
+        },
+        "search_sessions": {
+          "eager": false
+        },
+        "read_session": {
+          "eager": false
+        },
+        "memory_dashboard": {
+          "eager": false
+        }
+      }
+    }
+  }
+}

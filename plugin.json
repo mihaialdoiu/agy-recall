@@ -1,0 +1,30 @@
+{
+  "name": "agy-recall",
+  "displayName": "agy-recall",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Project Blackboard, Verbatim Session Archive, and Memory Dashboard for Google Antigravity (App, CLI, and IDE).",
+  "author": {
+    "name": "Mihai Aldoiu",
+    "url": "https://github.com/mihaialdoiu"
+  },
+  "repository": "https://github.com/mihaialdoiu/agy-recall",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "recall",
+    "blackboard",
+    "dashboard",
+    "projects",
+    "history",
+    "conversations",
+    "search",
+    "mcp",
+    "swarm"
+  ],
+  "suggestedPrompts": [
+    "Open the Memory Dashboard",
+    "Read the active project blackboard before starting work",
+    "Search past sessions in this project for file edits or command errors"
+  ]
+}

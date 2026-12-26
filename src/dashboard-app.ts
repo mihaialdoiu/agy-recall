@@ -1,0 +1,1323 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  type McpUiHostContext,
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
+
+interface BoardSourceRef {
+  client: string;
+  conversationId: string;
+  step?: number;
+}
+
+interface BoardEntryView {
+  key: string;
+  title: string;
+  body: string;
+  revision: string;
+  updatedAt: number;
+  bytes: number;
+  estTokens: number;
+  source?: BoardSourceRef;
+  filePath: string;
+  scopeKey: string;
+  scopeLabel: string;
+}
+
+interface BoardSummaryView {
+  scopeKey: string;
+  label: string;
+  dirName: string;
+  editable: boolean;
+  entryCount: number;
+  totalBytes: number;
+  estTokens: number;
+  snapshotMode: "empty" | "inline" | "index";
+  entries: BoardEntryView[];
+}
+
+interface ProjectArchiveView {
+  label: string;
+  scopeKey: string;
+  sessionCount: number;
+  latestUpdatedMs: number;
+  workspaces?: string[];
+  hasCustomLabel?: boolean;
+}
+
+interface LatencyStatsView {
+  count: number;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  maxMs: number;
+}
+
+interface TelemetryEventView {
+  ts: string;
+  kind: "hook" | "tool";
+  name: string;
+  scope: string;
+  durationMs: number;
+  bytes: number;
+  estTokens: number;
+  isError: boolean;
+  incomplete?: boolean;
+  boardMode?: string;
+  entryCount?: number;
+  queryPreview?: string;
+}
+
+interface DashboardStateView {
+  generatedAt: string;
+  boardsHome: string;
+  currentScope: string;
+  inlineBoardCapBytes: number;
+  totalEntries: number;
+  boards: BoardSummaryView[];
+  archive: {
+    totalSessions: number;
+    clientCounts: Record<string, number>;
+    coverageLabel: string;
+    projects: ProjectArchiveView[];
+  };
+  backends: {
+    nodeVersion: string;
+    sqliteBackend: string;
+    rgAvailable: boolean;
+  };
+  baselineTokens: {
+    rulesBytes: number;
+    rulesEstTokens: number;
+    eagerTools: string[];
+    lazyTools: string[];
+    eagerSchemaBytes: number;
+    eagerSchemaEstTokens: number;
+    lazySchemaBytes: number;
+    lazySavedEstTokens: number;
+    inlineBoardCapBytes: number;
+    inlineBoardCapEstTokens: number;
+    totalFixedEstTokens: number;
+  };
+  telemetry: {
+    totalEvents: number;
+    hookCount: number;
+    toolCount: number;
+    errorCount: number;
+    incompleteCount: number;
+    totalEstTokens: number;
+    hookEstTokens: number;
+    toolEstTokens: number;
+    todayEstTokens: number;
+    hookLatency: LatencyStatsView;
+    toolLatency: LatencyStatsView;
+    byTool: Array<{
+      name: string;
+      count: number;
+      avgMs: number;
+      p95Ms: number;
+      totalEstTokens: number;
+      errors: number;
+    }>;
+    byDay: Array<{ date: string; calls: number; estTokens: number }>;
+    recentEvents: TelemetryEventView[];
+  };
+}
+
+interface SearchPlaygroundResult {
+  text: string;
+  isError: boolean;
+  durationMs: number;
+  bytes: number;
+  estTokens: number;
+}
+
+type TabId = "overview" | "memory" | "telemetry" | "archive";
+
+const TAB_DEFS: Array<{ id: TabId; label: string }> = [
+  { id: "overview", label: "Overview & Costs" },
+  { id: "memory", label: "Shared Memory" },
+  { id: "telemetry", label: "Latency & Audit" },
+  { id: "archive", label: "Archive & Search" },
+];
+
+let state: DashboardStateView | null = null;
+let activeTab: TabId = "overview";
+let selectedScopeFilter = "all";
+let memoryQuery = "";
+let statusBanner: { kind: "ok" | "err" | "warn"; text: string } | null = null;
+let lastSearchResult: SearchPlaygroundResult | null = null;
+let isBusy = false;
+let currentConversationId = "";
+
+let deleteTarget: { scopeKey: string; key: string; expectedRevision: string } | null = null;
+let editingEntry: { scopeKey: string; key: string; expectedRevision: string } | null = null;
+let renameTarget: ProjectArchiveView | null = null;
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: Record<string, string | number | boolean | undefined>,
+  children?: Array<Node | string | null | undefined>,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === false) continue;
+      if (v === true) {
+        node.setAttribute(k, "");
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (children) {
+    for (const child of children) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+  }
+  return node;
+}
+
+function fmtNum(n: number): string {
+  return Number.isFinite(n) ? n.toLocaleString() : "0";
+}
+
+function fmtBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function fmtRelative(ms: number): string {
+  if (!ms || ms <= 0) return "—";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function fmtShortTs(iso: string): string {
+  const d = Date.parse(iso);
+  if (Number.isNaN(d)) return iso;
+  const dt = new Date(d);
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mi = String(dt.getMinutes()).padStart(2, "0");
+  const ss = String(dt.getSeconds()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
+function setBanner(kind: "ok" | "err" | "warn", text: string): void {
+  statusBanner = { kind, text };
+}
+
+function buildAppShell(): {
+  root: HTMLElement;
+  subtitle: HTMLElement;
+  refreshBtn: HTMLButtonElement;
+  tabButtons: Map<TabId, HTMLButtonElement>;
+  tabPanels: Map<TabId, HTMLElement>;
+  entryDialog: HTMLDialogElement;
+  entryDialogTitle: HTMLElement;
+  entryScopeSelect: HTMLSelectElement;
+  entryKeyInput: HTMLInputElement;
+  entryTitleInput: HTMLInputElement;
+  entryBodyInput: HTMLTextAreaElement;
+  entryFormError: HTMLElement;
+  deleteDialog: HTMLDialogElement;
+  deleteDialogText: HTMLElement;
+  clearDialog: HTMLDialogElement;
+  renameDialog: HTMLDialogElement;
+  renameDialogMeta: HTMLElement;
+  renameLabelInput: HTMLInputElement;
+  renameResetBtn: HTMLButtonElement;
+  renameFormError: HTMLElement;
+} {
+  const root = el("div", { class: "app" });
+
+  const subtitle = el("span", { class: "brand-subtitle" }, ["Loading shared memory state..."]);
+  const refreshBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Refresh"]);
+  const newBtn = el("button", { type: "button", class: "btn btn-sm btn-primary" }, ["+ New Entry"]);
+
+  const header = el("header", { class: "app-header" }, [
+    el("div", { class: "brand" }, [
+      el("h1", { class: "brand-title" }, ["agy-recall Dashboard"]),
+      subtitle,
+    ]),
+    el("div", { class: "header-actions" }, [newBtn, refreshBtn]),
+  ]);
+  root.appendChild(header);
+
+  const tablist = el("div", { class: "tablist", role: "tablist", "aria-label": "Dashboard sections" });
+  const tabButtons = new Map<TabId, HTMLButtonElement>();
+  const tabPanels = new Map<TabId, HTMLElement>();
+
+  for (const def of TAB_DEFS) {
+    const btn = el("button", {
+      type: "button",
+      role: "tab",
+      id: `tab-${def.id}`,
+      class: "tab-btn",
+      "aria-selected": def.id === activeTab ? "true" : "false",
+      tabindex: def.id === activeTab ? "0" : "-1",
+    }, [def.label]);
+
+    btn.addEventListener("click", () => selectTab(def.id, false));
+    btn.addEventListener("keydown", (e) => {
+      const idx = TAB_DEFS.findIndex((t) => t.id === def.id);
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        const next = TAB_DEFS[(idx + 1) % TAB_DEFS.length]!;
+        selectTab(next.id, true);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        const prev = TAB_DEFS[(idx - 1 + TAB_DEFS.length) % TAB_DEFS.length]!;
+        selectTab(prev.id, true);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        selectTab(TAB_DEFS[0]!.id, true);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        selectTab(TAB_DEFS[TAB_DEFS.length - 1]!.id, true);
+      }
+    });
+
+    tablist.appendChild(btn);
+    tabButtons.set(def.id, btn);
+  }
+  root.appendChild(tablist);
+
+  for (const def of TAB_DEFS) {
+    const panel = el("section", {
+      role: "tabpanel",
+      id: `panel-${def.id}`,
+      "aria-labelledby": `tab-${def.id}`,
+      hidden: def.id !== activeTab,
+    });
+    root.appendChild(panel);
+    tabPanels.set(def.id, panel);
+  }
+
+  // Native modal: create/edit blackboard entry
+  const entryDialogTitle = el("h1", { id: "entry-dialog-title", class: "dialog-title" }, ["New Memory Entry"]);
+  const entryScopeSelect = el("select", { id: "entry-scope", class: "select", required: true });
+  const entryKeyInput = el("input", {
+    id: "entry-key",
+    class: "input",
+    type: "text",
+    placeholder: "e.g. build-command",
+    pattern: "[a-z0-9][a-z0-9._-]{0,63}",
+    required: true,
+    autofocus: true,
+  });
+  const entryTitleInput = el("input", {
+    id: "entry-title",
+    class: "input",
+    type: "text",
+    placeholder: "Optional short title",
+  });
+  const entryBodyInput = el("textarea", {
+    id: "entry-body",
+    class: "textarea",
+    placeholder: "Markdown content (keep concise; never store secrets)",
+    required: true,
+  });
+  const entryFormError = el("div", { class: "status-banner is-err", hidden: true });
+
+  const entryCancelBtn = el("button", { type: "button", class: "btn" }, ["Cancel"]);
+  const entrySaveBtn = el("button", { type: "submit", class: "btn btn-primary" }, ["Save Entry"]);
+
+  const entryForm = el("form", { class: "dialog-body" }, [
+    entryDialogTitle,
+    entryFormError,
+    el("div", { class: "form-field" }, [
+      el("label", { for: "entry-scope" }, ["Scope"]),
+      entryScopeSelect,
+    ]),
+    el("div", { class: "form-field" }, [
+      el("label", { for: "entry-key" }, ["Key (lowercase slug: a-z, 0-9, '.', '_', '-')"]),
+      entryKeyInput,
+    ]),
+    el("div", { class: "form-field" }, [
+      el("label", { for: "entry-title" }, ["Title (optional)"]),
+      entryTitleInput,
+    ]),
+    el("div", { class: "form-field" }, [
+      el("label", { for: "entry-body" }, ["Body (Markdown)"]),
+      entryBodyInput,
+    ]),
+    el("div", { class: "dialog-actions" }, [entryCancelBtn, entrySaveBtn]),
+  ]);
+
+  const entryDialog = el("dialog", { id: "entry-dialog", "aria-labelledby": "entry-dialog-title" }, [entryForm]);
+  entryCancelBtn.addEventListener("click", () => {
+    entryDialog.returnValue = "cancel";
+    entryDialog.close();
+  });
+  entryDialog.addEventListener("close", () => {
+    entryDialog.returnValue = "";
+    editingEntry = null;
+    entryFormError.hidden = true;
+    entryScopeSelect.disabled = false;
+    entryKeyInput.disabled = false;
+  });
+  entryForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    entryFormError.hidden = true;
+    const scopeKey = editingEntry ? editingEntry.scopeKey : entryScopeSelect.value;
+    const key = (editingEntry ? editingEntry.key : entryKeyInput.value).trim().toLowerCase();
+    const title = entryTitleInput.value.trim();
+    const body = entryBodyInput.value.trim();
+    if (!scopeKey || !key || !body) {
+      entryFormError.textContent = "Scope, key, and body are required.";
+      entryFormError.hidden = false;
+      return;
+    }
+    entrySaveBtn.disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "dashboard_save_entry",
+        arguments: {
+          scopeKey,
+          key,
+          title,
+          body,
+          ...(editingEntry ? { expectedRevision: editingEntry.expectedRevision } : {}),
+        },
+      });
+      const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      if (res.isError || sc?.ok === false) {
+        entryFormError.textContent = sc?.message || "Failed to save entry.";
+        entryFormError.hidden = false;
+        renderAll();
+        return;
+      }
+      setBanner("ok", sc?.message || `Saved "${key}".`);
+      entryDialog.returnValue = "saved";
+      entryDialog.close();
+      renderAll();
+    } catch (err) {
+      entryFormError.textContent = err instanceof Error ? err.message : String(err);
+      entryFormError.hidden = false;
+    } finally {
+      entrySaveBtn.disabled = false;
+    }
+  });
+
+  // Native modal: delete confirmation (autofocus on Cancel)
+  const deleteDialogText = el("p", { style: "margin:0;color:var(--fg-secondary);" }, []);
+  const deleteForm = el("form", { method: "dialog", class: "dialog-body" }, [
+    el("h1", { id: "delete-dialog-title", class: "dialog-title" }, ["Delete memory entry?"]),
+    deleteDialogText,
+    el("div", { class: "dialog-actions" }, [
+      el("button", { type: "submit", value: "cancel", class: "btn", autofocus: true }, ["Cancel"]),
+      el("button", { type: "submit", value: "delete", class: "btn btn-danger" }, ["Delete"]),
+    ]),
+  ]);
+  const deleteDialog = el("dialog", { id: "delete-dialog", "aria-labelledby": "delete-dialog-title" }, [deleteForm]);
+  deleteDialog.addEventListener("close", async () => {
+    const choice = deleteDialog.returnValue;
+    deleteDialog.returnValue = "";
+    const target = deleteTarget;
+    deleteTarget = null;
+    if (choice !== "delete" || !target) return;
+    isBusy = true;
+    renderAll();
+    try {
+      const res = await app.callServerTool({
+        name: "dashboard_delete_entry",
+        arguments: target,
+      });
+      const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      setBanner(res.isError || sc?.ok === false ? "err" : "ok", sc?.message || `Deleted "${target.key}".`);
+    } catch (err) {
+      setBanner("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      isBusy = false;
+      renderAll();
+    }
+  });
+
+  // Native modal: clear telemetry confirmation
+  const clearForm = el("form", { method: "dialog", class: "dialog-body" }, [
+    el("h1", { id: "clear-dialog-title", class: "dialog-title" }, ["Clear telemetry log?"]),
+    el("p", { style: "margin:0;color:var(--fg-secondary);" }, [
+      "This removes all recorded latency and token audit events from telemetry.jsonl. Shared memory entries are not affected.",
+    ]),
+    el("div", { class: "dialog-actions" }, [
+      el("button", { type: "submit", value: "cancel", class: "btn", autofocus: true }, ["Cancel"]),
+      el("button", { type: "submit", value: "clear", class: "btn btn-danger" }, ["Clear Log"]),
+    ]),
+  ]);
+  const clearDialog = el("dialog", { id: "clear-dialog", "aria-labelledby": "clear-dialog-title" }, [clearForm]);
+  clearDialog.addEventListener("close", async () => {
+    const choice = clearDialog.returnValue;
+    clearDialog.returnValue = "";
+    if (choice !== "clear") return;
+    isBusy = true;
+    renderAll();
+    try {
+      const res = await app.callServerTool({ name: "dashboard_clear_telemetry", arguments: {} });
+      const sc = res.structuredContent as { state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      setBanner("ok", "Telemetry log cleared.");
+    } catch (err) {
+      setBanner("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      isBusy = false;
+      renderAll();
+    }
+  });
+
+  newBtn.addEventListener("click", () => openEntryModal(null));
+  refreshBtn.addEventListener("click", () => void refreshState());
+
+  // Native modal: rename project display label
+  const renameDialogMeta = el("div", { class: "card-meta" }, []);
+  const renameLabelInput = el("input", {
+    id: "rename-label-input",
+    class: "input",
+    type: "text",
+    maxlength: 80,
+    placeholder: "e.g. Crossplane",
+    autofocus: true,
+  });
+  const renameFormError = el("div", { class: "status-banner is-err", hidden: true });
+  const renameResetBtn = el("button", { type: "button", class: "btn" }, ["Reset to Auto"]);
+  const renameCancelBtn = el("button", { type: "button", class: "btn" }, ["Cancel"]);
+  const renameSaveBtn = el("button", { type: "submit", class: "btn btn-primary" }, ["Save Name"]);
+
+  const renameForm = el("form", { class: "dialog-body" }, [
+    el("h1", { id: "rename-dialog-title", class: "dialog-title" }, ["Rename Project Label"]),
+    renameDialogMeta,
+    renameFormError,
+    el("div", { class: "form-field" }, [
+      el("label", { for: "rename-label-input" }, ["Display name (shown across all dashboard tabs)"]),
+      renameLabelInput,
+    ]),
+    el("div", { class: "dialog-actions" }, [renameResetBtn, renameCancelBtn, renameSaveBtn]),
+  ]);
+  const renameDialog = el("dialog", { id: "rename-dialog", "aria-labelledby": "rename-dialog-title" }, [renameForm]);
+
+  const submitRename = async (label: string) => {
+    if (!renameTarget) return;
+    renameFormError.hidden = true;
+    renameSaveBtn.disabled = true;
+    renameResetBtn.disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "dashboard_rename_scope",
+        arguments: { scopeKey: renameTarget.scopeKey, label },
+      });
+      const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      if (res.isError || sc?.ok === false) {
+        renameFormError.textContent = sc?.message || "Failed to rename project.";
+        renameFormError.hidden = false;
+        return;
+      }
+      setBanner("ok", sc?.message || "Project label updated.");
+      renameDialog.returnValue = "saved";
+      renameDialog.close();
+      renderAll();
+    } catch (err) {
+      renameFormError.textContent = err instanceof Error ? err.message : String(err);
+      renameFormError.hidden = false;
+    } finally {
+      renameSaveBtn.disabled = false;
+      renameResetBtn.disabled = false;
+    }
+  };
+
+  renameCancelBtn.addEventListener("click", () => {
+    renameDialog.returnValue = "cancel";
+    renameDialog.close();
+  });
+  renameResetBtn.addEventListener("click", () => void submitRename(""));
+  renameForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void submitRename(renameLabelInput.value.trim());
+  });
+  renameDialog.addEventListener("close", () => {
+    renameDialog.returnValue = "";
+    renameTarget = null;
+    renameFormError.hidden = true;
+  });
+
+  root.appendChild(entryDialog);
+  root.appendChild(deleteDialog);
+  root.appendChild(clearDialog);
+  root.appendChild(renameDialog);
+  document.body.replaceChildren(root);
+
+  return {
+    root,
+    subtitle,
+    refreshBtn,
+    tabButtons,
+    tabPanels,
+    entryDialog,
+    entryDialogTitle,
+    entryScopeSelect,
+    entryKeyInput,
+    entryTitleInput,
+    entryBodyInput,
+    entryFormError,
+    deleteDialog,
+    deleteDialogText,
+    clearDialog,
+    renameDialog,
+    renameDialogMeta,
+    renameLabelInput,
+    renameResetBtn,
+    renameFormError,
+  };
+}
+
+const app = new App({ name: "agy-recall-dashboard", version: "0.1.0" }, {});
+const ui = buildAppShell();
+
+function selectTab(id: TabId, moveFocus: boolean): void {
+  activeTab = id;
+  for (const def of TAB_DEFS) {
+    const btn = ui.tabButtons.get(def.id)!;
+    const panel = ui.tabPanels.get(def.id)!;
+    const selected = def.id === id;
+    btn.setAttribute("aria-selected", selected ? "true" : "false");
+    btn.setAttribute("tabindex", selected ? "0" : "-1");
+    panel.hidden = !selected;
+    if (selected && moveFocus) {
+      btn.focus();
+      btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+}
+
+function getScopeOptions(): Array<{ value: string; label: string }> {
+  if (!state) return [{ value: "global", label: "Global" }];
+  const map = new Map<string, string>();
+  map.set("global", "Global (all projects)");
+  for (const b of state.boards) {
+    if (b.editable && !map.has(b.scopeKey)) {
+      map.set(b.scopeKey, `${b.label} (${b.scopeKey.slice(0, 18)})`);
+    }
+  }
+  for (const p of state.archive.projects) {
+    if (!map.has(p.scopeKey)) {
+      map.set(p.scopeKey, `${p.label} (${p.scopeKey.slice(0, 18)})`);
+    }
+  }
+  return [...map.entries()].map(([value, label]) => ({ value, label }));
+}
+
+function openEntryModal(entry: BoardEntryView | null): void {
+  ui.entryScopeSelect.replaceChildren();
+  for (const opt of getScopeOptions()) {
+    ui.entryScopeSelect.appendChild(el("option", { value: opt.value }, [opt.label]));
+  }
+  ui.entryFormError.hidden = true;
+
+  if (entry) {
+    editingEntry = {
+      scopeKey: entry.scopeKey,
+      key: entry.key,
+      expectedRevision: entry.revision,
+    };
+    ui.entryDialogTitle.textContent = `Edit "${entry.key}"`;
+    ui.entryScopeSelect.value = entry.scopeKey;
+    ui.entryScopeSelect.disabled = true;
+    ui.entryKeyInput.value = entry.key;
+    ui.entryKeyInput.disabled = true;
+    ui.entryTitleInput.value = entry.title === entry.key ? "" : entry.title;
+    ui.entryBodyInput.value = entry.body;
+  } else {
+    editingEntry = null;
+    ui.entryDialogTitle.textContent = "New Memory Entry";
+    ui.entryScopeSelect.disabled = false;
+    if (selectedScopeFilter !== "all" && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(selectedScopeFilter)}"]`)) {
+      ui.entryScopeSelect.value = selectedScopeFilter;
+    } else if (state?.currentScope && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(state.currentScope)}"]`)) {
+      ui.entryScopeSelect.value = state.currentScope;
+    } else {
+      ui.entryScopeSelect.value = "global";
+    }
+    ui.entryKeyInput.value = "";
+    ui.entryKeyInput.disabled = false;
+    ui.entryTitleInput.value = "";
+    ui.entryBodyInput.value = "";
+  }
+  ui.entryDialog.showModal();
+}
+
+function renderBannerNode(): HTMLElement | null {
+  if (!statusBanner) return null;
+  const cls =
+    statusBanner.kind === "ok"
+      ? "status-banner is-ok"
+      : statusBanner.kind === "warn"
+        ? "status-banner is-warn"
+        : "status-banner is-err";
+  return el("div", { class: cls }, [statusBanner.text]);
+}
+
+function renderOverviewPanel(): HTMLElement {
+  const wrap = el("div", { class: "panel-inner" });
+  const banner = renderBannerNode();
+  if (banner) wrap.appendChild(banner);
+
+  if (!state) {
+    wrap.appendChild(el("div", { class: "empty-state" }, ["Waiting for agy-recall server data..."]));
+    return wrap;
+  }
+
+  const t = state.telemetry;
+  const b = state.baselineTokens;
+
+  const latencySub =
+    t.toolLatency.count > 0 || t.hookLatency.count > 0
+      ? `Hook p50: ${t.hookLatency.p50Ms}ms · Tool p95: ${t.toolLatency.p95Ms}ms`
+      : "No calls recorded yet";
+
+  wrap.appendChild(
+    el("div", { class: "kpi-grid" }, [
+      el("div", { class: "kpi-card" }, [
+        el("span", { class: "kpi-label" }, ["Shared Entries"]),
+        el("span", { class: "kpi-value" }, [fmtNum(state.totalEntries)]),
+        el("span", { class: "kpi-sub" }, [`${state.boards.length} board(s) tracked`]),
+      ]),
+      el("div", { class: "kpi-card" }, [
+        el("span", { class: "kpi-label" }, ["Indexed Sessions"]),
+        el("span", { class: "kpi-value" }, [fmtNum(state.archive.totalSessions)]),
+        el("span", { class: "kpi-sub" }, [state.archive.coverageLabel || "none"]),
+      ]),
+      el("div", { class: "kpi-card" }, [
+        el("span", { class: "kpi-label" }, ["Median / p95 Latency"]),
+        el("span", { class: "kpi-value" }, [
+          t.toolLatency.count > 0 ? `${t.toolLatency.p50Ms}ms` : `${t.hookLatency.p50Ms}ms`,
+        ]),
+        el("span", { class: "kpi-sub" }, [latencySub]),
+      ]),
+      el("div", { class: "kpi-card" }, [
+        el("span", { class: "kpi-label" }, ["Est. Token Spend (24h)"]),
+        el("span", { class: "kpi-value" }, [`~${fmtNum(t.todayEstTokens)}`]),
+        el("span", { class: "kpi-sub" }, [`Total logged: ~${fmtNum(t.totalEstTokens)} tok`]),
+      ]),
+    ]),
+  );
+
+  const overheadCard = el("div", { class: "card" }, [
+    el("div", { class: "card-header" }, [
+      el("h2", { class: "card-title" }, ["Fixed Token Overhead & Optimization"]),
+      el("span", { class: "badge badge-ok" }, [`Saving ~${fmtNum(b.lazySavedEstTokens)} tok/turn`]),
+    ]),
+    el("dl", { class: "kv-list" }, [
+      el("dt", {}, ["Rules file (rules/AGENTS.md)"]),
+      el("dd", {}, [`${fmtBytes(b.rulesBytes)} (~${fmtNum(b.rulesEstTokens)} tok)`]),
+      el("dt", {}, [`Eager MCP tool schemas (${b.eagerTools.join(", ") || "none"})`]),
+      el("dd", {}, [`${fmtBytes(b.eagerSchemaBytes)} (~${fmtNum(b.eagerSchemaEstTokens)} tok)`]),
+      el("dt", {}, [`Lazy MCP tool schemas (${b.lazyTools.join(", ") || "none"})`]),
+      el("dd", {}, [`${fmtBytes(b.lazySchemaBytes)} (~${fmtNum(b.lazySavedEstTokens)} tok saved)`]),
+      el("dt", {}, ["SessionStart inline board cap"]),
+      el("dd", {}, [`${fmtBytes(b.inlineBoardCapBytes)} (max ~${fmtNum(b.inlineBoardCapEstTokens)} tok)`]),
+      el("dt", {}, ["Total fixed baseline / turn"]),
+      el("dd", {}, [`~${fmtNum(b.totalFixedEstTokens)} tok`]),
+    ]),
+  ]);
+  wrap.appendChild(overheadCard);
+
+  const backendCard = el("div", { class: "card" }, [
+    el("div", { class: "card-header" }, [
+      el("h2", { class: "card-title" }, ["Runtime Backends & Storage"]),
+      el("span", { class: "card-meta" }, [`Updated ${fmtShortTs(state.generatedAt)}`]),
+    ]),
+    el("div", { class: "pill-row" }, [
+      el("span", { class: "pill" }, [`Node ${state.backends.nodeVersion}`]),
+      el("span", { class: "pill" }, [`SQLite: ${state.backends.sqliteBackend}`]),
+      el("span", { class: "pill" }, [
+        `ripgrep: ${state.backends.rgAvailable ? "enabled" : "JS fallback"}`,
+      ]),
+      el("span", { class: "pill" }, [`Errors: ${t.errorCount}`]),
+      el("span", { class: "pill" }, [`Incomplete scans: ${t.incompleteCount}`]),
+    ]),
+    el("div", { class: "card-meta" }, [
+      "Boards path: ",
+      el("span", { class: "code-inline" }, [state.boardsHome]),
+    ]),
+  ]);
+  wrap.appendChild(backendCard);
+
+  return wrap;
+}
+
+function renderMemoryPanel(): HTMLElement {
+  const wrap = el("div", { class: "panel-inner" });
+  const banner = renderBannerNode();
+  if (banner) wrap.appendChild(banner);
+
+  if (!state) {
+    wrap.appendChild(el("div", { class: "empty-state" }, ["Loading shared memory boards..."]));
+    return wrap;
+  }
+
+  // Scope filter pills
+  const pillRow = el("div", { class: "pill-row" });
+  const addFilterPill = (value: string, label: string) => {
+    const btn = el("button", {
+      type: "button",
+      class: "pill pill-btn",
+      "aria-pressed": selectedScopeFilter === value ? "true" : "false",
+    }, [label]);
+    btn.addEventListener("click", () => {
+      selectedScopeFilter = value;
+      renderAll();
+    });
+    pillRow.appendChild(btn);
+  };
+  addFilterPill("all", `All (${state.totalEntries})`);
+  for (const board of state.boards) {
+    addFilterPill(board.scopeKey, `${board.label} (${board.entryCount})`);
+  }
+  wrap.appendChild(pillRow);
+
+  // Search box
+  const filterInput = el("input", {
+    type: "search",
+    class: "input",
+    placeholder: "Filter entries by key, title, or content...",
+    value: memoryQuery,
+    "aria-label": "Filter memory entries",
+  });
+  filterInput.addEventListener("input", () => {
+    memoryQuery = filterInput.value;
+    renderMemoryEntriesInto(entriesContainer);
+  });
+  wrap.appendChild(el("div", { class: "toolbar" }, [filterInput]));
+
+  const entriesContainer = el("div", { class: "panel-inner" });
+  renderMemoryEntriesInto(entriesContainer);
+  wrap.appendChild(entriesContainer);
+
+  return wrap;
+}
+
+function renderMemoryEntriesInto(container: HTMLElement): void {
+  container.replaceChildren();
+  if (!state) return;
+
+  const q = memoryQuery.trim().toLowerCase();
+  const visibleBoards = state.boards.filter(
+    (b) => selectedScopeFilter === "all" || b.scopeKey === selectedScopeFilter,
+  );
+
+  let renderedCount = 0;
+  for (const board of visibleBoards) {
+    const matchingEntries = q
+      ? board.entries.filter((e) =>
+          `${e.key} ${e.title} ${e.body} ${e.scopeLabel}`.toLowerCase().includes(q),
+        )
+      : board.entries;
+
+    if (selectedScopeFilter === "all" && q && matchingEntries.length === 0) continue;
+
+    const pct = Math.min(100, Math.round((board.totalBytes / state.inlineBoardCapBytes) * 100));
+    const modeBadgeCls =
+      board.snapshotMode === "inline"
+        ? "badge badge-ok"
+        : board.snapshotMode === "index"
+          ? "badge badge-warn"
+          : "badge badge-muted";
+    const modeLabel =
+      board.snapshotMode === "inline"
+        ? "inline"
+        : board.snapshotMode === "index"
+          ? "collapsed to index"
+          : "empty";
+
+    const card = el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("div", {}, [
+          el("h2", { class: "card-title" }, [
+            board.label,
+            board.scopeKey === state.currentScope ? " (current)" : "",
+          ]),
+          el("div", { class: "card-meta" }, [board.scopeKey]),
+        ]),
+        el("span", { class: modeBadgeCls }, [modeLabel]),
+      ]),
+      el("div", { class: "meter-wrap" }, [
+        el("div", { class: "card-meta" }, [
+          `${fmtBytes(board.totalBytes)} / ${fmtBytes(state.inlineBoardCapBytes)} inline cap (~${fmtNum(board.estTokens)} tok)`,
+        ]),
+        el("div", { class: "meter-track" }, [
+          el("div", {
+            class: `meter-fill${board.totalBytes > state.inlineBoardCapBytes ? " is-over" : pct > 80 ? " is-warn" : ""}`,
+            style: `width:${pct}%`,
+          }),
+        ]),
+      ]),
+    ]);
+
+    if (matchingEntries.length === 0) {
+      card.appendChild(
+        el("div", { class: "empty-state" }, [
+          q ? `No entries matching "${memoryQuery}".` : "No entries stored on this board yet.",
+        ]),
+      );
+    } else {
+      const list = el("div", { class: "entry-list" });
+      for (const entry of matchingEntries) {
+        renderedCount += 1;
+        const editBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Edit"]);
+        const delBtn = el("button", { type: "button", class: "btn btn-sm btn-danger" }, ["Delete"]);
+        editBtn.addEventListener("click", () => openEntryModal(entry));
+        delBtn.addEventListener("click", () => {
+          deleteTarget = {
+            scopeKey: entry.scopeKey,
+            key: entry.key,
+            expectedRevision: entry.revision,
+          };
+          ui.deleteDialogText.textContent = `Remove "${entry.key}" from ${entry.scopeLabel} (rev=${entry.revision})?`;
+          ui.deleteDialog.showModal();
+        });
+
+        const srcText = entry.source?.conversationId
+          ? ` · from ${entry.source.conversationId.slice(0, 8)}${entry.source.step !== undefined ? `#${entry.source.step}` : ""}`
+          : "";
+
+        list.appendChild(
+          el("article", { class: "entry-card" }, [
+            el("div", { class: "entry-head" }, [
+              el("div", { class: "entry-title-group" }, [
+                el("div", { class: "entry-key" }, [
+                  entry.key,
+                  entry.title && entry.title !== entry.key ? ` — ${entry.title}` : "",
+                ]),
+                el("div", { class: "entry-meta" }, [
+                  `rev=${entry.revision} · ${fmtRelative(entry.updatedAt)} · ${fmtBytes(entry.bytes)} (~${fmtNum(entry.estTokens)} tok)${srcText}`,
+                ]),
+              ]),
+              board.editable ? el("div", { class: "entry-actions" }, [editBtn, delBtn]) : null,
+            ]),
+            el("pre", { class: "entry-body" }, [entry.body]),
+          ]),
+        );
+      }
+      card.appendChild(list);
+    }
+
+    container.appendChild(card);
+  }
+
+  if (renderedCount === 0 && q) {
+    container.appendChild(el("div", { class: "empty-state" }, [`No entries found for "${memoryQuery}".`]));
+  }
+}
+
+function renderTelemetryPanel(): HTMLElement {
+  const wrap = el("div", { class: "panel-inner" });
+  const banner = renderBannerNode();
+  if (banner) wrap.appendChild(banner);
+
+  if (!state) {
+    wrap.appendChild(el("div", { class: "empty-state" }, ["Loading telemetry..."]));
+    return wrap;
+  }
+
+  const t = state.telemetry;
+  const clearBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm btn-danger",
+    disabled: t.totalEvents === 0,
+  }, ["Clear Log"]);
+  clearBtn.addEventListener("click", () => ui.clearDialog.showModal());
+
+  // 7-day token chart
+  const maxDayTokens = Math.max(1, ...t.byDay.map((d) => d.estTokens));
+  const chart = el("div", { class: "bar-chart", role: "img", "aria-label": "Estimated tokens over the last 7 days" });
+  for (const day of t.byDay) {
+    const heightPct = day.estTokens > 0 ? Math.max(6, Math.round((day.estTokens / maxDayTokens) * 100)) : 4;
+    chart.appendChild(
+      el("div", { class: "bar-col", title: `${day.date}: ${day.calls} calls, ~${day.estTokens} tok` }, [
+        el("span", { class: "bar-val" }, [day.estTokens > 0 ? fmtNum(day.estTokens) : "0"]),
+        el("div", {
+          class: `bar-fill${day.estTokens === 0 ? " is-zero" : ""}`,
+          style: `height:${heightPct}%`,
+        }),
+        el("span", { class: "bar-lbl" }, [day.date.slice(5)]),
+      ]),
+    );
+  }
+
+  wrap.appendChild(
+    el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("h2", { class: "card-title" }, ["7-Day Estimated Token Usage"]),
+        clearBtn,
+      ]),
+      chart,
+    ]),
+  );
+
+  // Per-operation summary table
+  const byToolTable = el("table", {
+    class: "data-table",
+    style: '--label-2:"Calls";--label-3:"Avg ms";--label-4:"p95 ms";--label-5:"Est. tok";--label-6:"Errors";',
+  });
+  byToolTable.appendChild(
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", {}, ["Operation"]),
+        el("th", { class: "num" }, ["Calls"]),
+        el("th", { class: "num" }, ["Avg ms"]),
+        el("th", { class: "num" }, ["p95 ms"]),
+        el("th", { class: "num" }, ["Est. tok"]),
+        el("th", { class: "num" }, ["Errors"]),
+      ]),
+    ]),
+  );
+  const byToolBody = el("tbody");
+  for (const row of t.byTool) {
+    byToolBody.appendChild(
+      el("tr", {}, [
+        el("th", {}, [row.name]),
+        el("td", { class: "num" }, [fmtNum(row.count)]),
+        el("td", { class: "num" }, [String(row.avgMs)]),
+        el("td", { class: "num" }, [String(row.p95Ms)]),
+        el("td", { class: "num" }, [`~${fmtNum(row.totalEstTokens)}`]),
+        el("td", { class: "num" }, [String(row.errors)]),
+      ]),
+    );
+  }
+  byToolTable.appendChild(byToolBody);
+
+  wrap.appendChild(
+    el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("h2", { class: "card-title" }, ["Per-Operation Breakdown"]),
+        el("span", { class: "card-meta" }, [`${t.hookCount} hooks · ${t.toolCount} tool calls`]),
+      ]),
+      t.byTool.length === 0
+        ? el("div", { class: "empty-state" }, [
+            "No telemetry events recorded yet. Hook and tool calls will appear here automatically.",
+          ])
+        : el("div", { tabindex: "0", role: "region", "aria-label": "Per-operation latency and tokens", class: "table-wrapper" }, [
+            byToolTable,
+          ]),
+    ]),
+  );
+
+  // Recent audit events
+  const auditTable = el("table", {
+    class: "data-table",
+    style: '--label-2:"Time";--label-3:"Scope";--label-4:"ms";--label-5:"Est. tok";--label-6:"Status";--label-7:"Detail";',
+  });
+  auditTable.appendChild(
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", {}, ["Operation"]),
+        el("th", {}, ["Time"]),
+        el("th", {}, ["Scope"]),
+        el("th", { class: "num" }, ["ms"]),
+        el("th", { class: "num" }, ["Est. tok"]),
+        el("th", {}, ["Status"]),
+        el("th", {}, ["Detail"]),
+      ]),
+    ]),
+  );
+  const auditBody = el("tbody");
+  for (const ev of t.recentEvents) {
+    const statusCls = ev.isError
+      ? "badge badge-err"
+      : ev.incomplete
+        ? "badge badge-warn"
+        : "badge badge-ok";
+    const statusLbl = ev.isError ? "error" : ev.incomplete ? "incomplete" : "ok";
+    const detail = ev.kind === "hook"
+      ? `${ev.boardMode || "empty"} (${ev.entryCount ?? 0} entries)`
+      : ev.queryPreview || "";
+    auditBody.appendChild(
+      el("tr", {}, [
+        el("th", {}, [ev.name]),
+        el("td", { class: "mono" }, [fmtShortTs(ev.ts)]),
+        el("td", { class: "truncate", title: ev.scope }, [ev.scope || "—"]),
+        el("td", { class: "num" }, [String(ev.durationMs)]),
+        el("td", { class: "num" }, [`~${fmtNum(ev.estTokens)}`]),
+        el("td", {}, [el("span", { class: statusCls }, [statusLbl])]),
+        el("td", { class: "truncate", title: detail }, [detail || "—"]),
+      ]),
+    );
+  }
+  auditTable.appendChild(auditBody);
+
+  wrap.appendChild(
+    el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("h2", { class: "card-title" }, ["Recent Audit Log"]),
+        el("span", { class: "card-meta" }, [`Showing newest ${t.recentEvents.length} event(s)`]),
+      ]),
+      t.recentEvents.length === 0
+        ? el("div", { class: "empty-state" }, ["Audit log is empty."])
+        : el("div", { tabindex: "0", role: "region", "aria-label": "Recent audit events", class: "table-wrapper" }, [
+            auditTable,
+          ]),
+    ]),
+  );
+
+  return wrap;
+}
+
+function renderArchivePanel(): HTMLElement {
+  const wrap = el("div", { class: "panel-inner" });
+  const banner = renderBannerNode();
+  if (banner) wrap.appendChild(banner);
+
+  if (!state) {
+    wrap.appendChild(el("div", { class: "empty-state" }, ["Loading session archive..."]));
+    return wrap;
+  }
+
+  // Live search playground
+  const qInput = el("input", {
+    type: "search",
+    class: "input",
+    placeholder: "Test recall across sessions (e.g. keyvault, build error, file.ts)...",
+    "aria-label": "Search archive query",
+  });
+  const modeSelect = el("select", { class: "select", "aria-label": "Search mode" }, [
+    el("option", { value: "text" }, ["text"]),
+    el("option", { value: "file_history" }, ["file_history"]),
+    el("option", { value: "error_history" }, ["error_history"]),
+  ]);
+  const scopeSelect = el("select", { class: "select", "aria-label": "Search scope" }, [
+    el("option", { value: "all" }, ["All projects"]),
+  ]);
+  for (const p of state.archive.projects) {
+    scopeSelect.appendChild(el("option", { value: p.scopeKey }, [`${p.label} (${p.sessionCount})`]));
+  }
+  const runBtn = el("button", { type: "submit", class: "btn btn-primary" }, ["Run Search"]);
+
+  const searchResultBox = el("div", { class: "panel-inner" });
+  const showSearchResult = (res: SearchPlaygroundResult | null) => {
+    searchResultBox.replaceChildren();
+    if (!res) return;
+    searchResultBox.appendChild(
+      el("div", { class: "pill-row" }, [
+        el("span", { class: `badge ${res.isError ? "badge-err" : "badge-ok"}` }, [
+          res.isError ? "error" : "ok",
+        ]),
+        el("span", { class: "pill" }, [`${res.durationMs} ms`]),
+        el("span", { class: "pill" }, [`${fmtBytes(res.bytes)} (~${fmtNum(res.estTokens)} tok)`]),
+      ]),
+    );
+    searchResultBox.appendChild(el("pre", { class: "search-output" }, [res.text]));
+  };
+  showSearchResult(lastSearchResult);
+
+  const searchForm = el("form", { class: "toolbar" }, [qInput, modeSelect, scopeSelect, runBtn]);
+  searchForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const query = qInput.value.trim();
+    if (!query) return;
+    runBtn.disabled = true;
+    try {
+      const chosenScope = scopeSelect.value;
+      const res = await app.callServerTool({
+        name: "dashboard_search",
+        arguments: {
+          query,
+          mode: modeSelect.value,
+          allScopes: chosenScope === "all",
+          scopeKey: chosenScope === "all" ? "" : chosenScope,
+          maxSessions: 10,
+        },
+      });
+      const sc = res.structuredContent as SearchPlaygroundResult | undefined;
+      lastSearchResult = sc || {
+        text: "No structured result returned.",
+        isError: Boolean(res.isError),
+        durationMs: 0,
+        bytes: 0,
+        estTokens: 0,
+      };
+      showSearchResult(lastSearchResult);
+    } catch (err) {
+      lastSearchResult = {
+        text: err instanceof Error ? err.message : String(err),
+        isError: true,
+        durationMs: 0,
+        bytes: 0,
+        estTokens: 0,
+      };
+      showSearchResult(lastSearchResult);
+    } finally {
+      runBtn.disabled = false;
+    }
+  });
+
+  wrap.appendChild(
+    el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("h2", { class: "card-title" }, ["Live Search Playground"]),
+        el("span", { class: "card-meta" }, ["Does not pollute telemetry log"]),
+      ]),
+      searchForm,
+      searchResultBox,
+    ]),
+  );
+
+  // Per-project archive table
+  const projTable = el("table", {
+    class: "data-table",
+    style: '--label-2:"Sessions";--label-3:"Last Active";--label-4:"Scope Key";--label-5:"Action";',
+  });
+  projTable.appendChild(
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", {}, ["Project"]),
+        el("th", { class: "num" }, ["Sessions"]),
+        el("th", {}, ["Last Active"]),
+        el("th", {}, ["Scope Key"]),
+        el("th", {}, ["Action"]),
+      ]),
+    ]),
+  );
+  const projBody = el("tbody");
+  for (const p of state.archive.projects) {
+    const renameBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Rename"]);
+    renameBtn.addEventListener("click", () => {
+      renameTarget = p;
+      ui.renameFormError.hidden = true;
+      const folderInfo = p.workspaces && p.workspaces.length > 0 ? ` · folders: ${p.workspaces.join(", ")}` : "";
+      ui.renameDialogMeta.textContent = `${p.scopeKey}${folderInfo}`;
+      ui.renameLabelInput.value = p.label;
+      ui.renameResetBtn.disabled = !p.hasCustomLabel;
+      ui.renameDialog.showModal();
+    });
+
+    const headerChildren: Array<Node | string> = [
+      el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" }, [
+        el("span", {}, [p.label]),
+        p.hasCustomLabel ? el("span", { class: "badge badge-info" }, ["custom"]) : null,
+      ]),
+    ];
+    if (p.workspaces && p.workspaces.length > 1) {
+      headerChildren.push(
+        el("div", {
+          style: "font-weight:400;font-family:var(--font);font-size:10px;color:var(--fg-tertiary);white-space:normal;",
+        }, [p.workspaces.join(", ")]),
+      );
+    }
+
+    projBody.appendChild(
+      el("tr", {}, [
+        el("th", {}, headerChildren),
+        el("td", { class: "num" }, [fmtNum(p.sessionCount)]),
+        el("td", {}, [fmtRelative(p.latestUpdatedMs)]),
+        el("td", { class: "mono truncate", title: p.scopeKey }, [p.scopeKey]),
+        el("td", {}, [renameBtn]),
+      ]),
+    );
+  }
+  projTable.appendChild(projBody);
+
+  wrap.appendChild(
+    el("div", { class: "card" }, [
+      el("div", { class: "card-header" }, [
+        el("h2", { class: "card-title" }, ["Archive Coverage by Project"]),
+        el("span", { class: "card-meta" }, [
+          `${state.archive.totalSessions} total · ${state.archive.coverageLabel || "none"}`,
+        ]),
+      ]),
+      state.archive.projects.length === 0
+        ? el("div", { class: "empty-state" }, ["No indexed sessions found."])
+        : el("div", { tabindex: "0", role: "region", "aria-label": "Projects in session archive", class: "table-wrapper" }, [
+            projTable,
+          ]),
+    ]),
+  );
+
+  return wrap;
+}
+
+function renderAll(): void {
+  ui.refreshBtn.disabled = isBusy;
+  if (state) {
+    const scopeHint = state.currentScope ? ` · scope: ${state.currentScope}` : "";
+    ui.subtitle.textContent = `${state.totalEntries} shared entries · ${state.archive.totalSessions} sessions (${state.archive.coverageLabel || "none"})${scopeHint}`;
+  }
+  ui.tabPanels.get("overview")!.replaceChildren(renderOverviewPanel());
+  ui.tabPanels.get("memory")!.replaceChildren(renderMemoryPanel());
+  ui.tabPanels.get("telemetry")!.replaceChildren(renderTelemetryPanel());
+  ui.tabPanels.get("archive")!.replaceChildren(renderArchivePanel());
+}
+
+async function refreshState(): Promise<void> {
+  isBusy = true;
+  renderAll();
+  try {
+    const res = await app.callServerTool({
+      name: "dashboard_get_state",
+      arguments: currentConversationId ? { conversationId: currentConversationId } : {},
+    });
+    const sc = res.structuredContent as DashboardStateView | undefined;
+    if (sc) {
+      state = sc;
+      statusBanner = null;
+    } else if (res.isError) {
+      setBanner("err", "Failed to refresh dashboard state.");
+    }
+  } catch (err) {
+    setBanner("err", err instanceof Error ? err.message : String(err));
+  } finally {
+    isBusy = false;
+    renderAll();
+  }
+}
+
+function applyHostContext(ctx: McpUiHostContext | undefined): void {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
+// Register handlers BEFORE connect() so initial tool input/result are never missed.
+app.ontoolinput = ({ arguments: args }) => {
+  const cid = (args as Record<string, unknown> | undefined)?.conversationId;
+  if (typeof cid === "string" && cid.trim()) {
+    currentConversationId = cid.trim();
+  }
+};
+
+app.ontoolresult = (result) => {
+  const sc = result.structuredContent as DashboardStateView | undefined;
+  if (sc && Array.isArray(sc.boards)) {
+    state = sc;
+    statusBanner = null;
+    renderAll();
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyHostContext(ctx);
+};
+
+async function init(): Promise<void> {
+  renderAll();
+  await app.connect();
+  applyHostContext(app.getHostContext());
+  if (!state) {
+    await refreshState();
+  }
+}
+
+init().catch((err) => {
+  setBanner("err", `Failed to connect to Antigravity host: ${err instanceof Error ? err.message : String(err)}`);
+  renderAll();
+});

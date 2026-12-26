@@ -1,0 +1,359 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { DASHBOARD_MIME_TYPE, DASHBOARD_RESOURCE_URI, computeCommonWorkspaceParentLabel, loadScopeLabels } from "../src/dashboard.js";
+import {
+  clearTelemetryEvents,
+  estimateTokens,
+  readTelemetryEvents,
+  recordTelemetryEvent,
+  summarizeTelemetry,
+} from "../src/telemetry.js";
+import { executeToolResult } from "../src/tools.js";
+
+function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mem-dash-test-"));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    const res = fn(dir);
+    if (res && typeof (res as Promise<void>).then === "function") {
+      return (res as Promise<void>).finally(cleanup);
+    }
+    cleanup();
+    return Promise.resolve();
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+test("telemetry estimates tokens, computes p50/p95, and clears cleanly", () =>
+  withTempDir((tmpDir) => {
+    assert.equal(estimateTokens(0), 0);
+    assert.equal(estimateTokens(10), 3);
+    assert.equal(estimateTokens(400), 100);
+
+    const now = Date.now();
+    const mkIso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    recordTelemetryEvent(
+      {
+        ts: mkIso(-1000),
+        kind: "hook",
+        name: "SessionStart",
+        scope: "project/test",
+        durationMs: 12,
+        bytes: 400,
+        estTokens: 100,
+        isError: false,
+        boardMode: "inline",
+        entryCount: 2,
+      },
+      tmpDir,
+    );
+
+    const toolDurations = [5, 10, 15, 20, 100];
+    for (let i = 0; i < toolDurations.length; i += 1) {
+      recordTelemetryEvent(
+        {
+          ts: mkIso(-500 + i * 10),
+          kind: "tool",
+          name: "search_sessions",
+          scope: "all-scopes",
+          durationMs: toolDurations[i]!,
+          bytes: 800,
+          estTokens: 200,
+          isError: i === 4,
+          incomplete: i === 4,
+          queryPreview: `q${i}`,
+        },
+        tmpDir,
+      );
+    }
+
+    const events = readTelemetryEvents(tmpDir, 50);
+    assert.equal(events.length, 6);
+
+    const summary = summarizeTelemetry(events, now);
+    assert.equal(summary.totalEvents, 6);
+    assert.equal(summary.hookCount, 1);
+    assert.equal(summary.toolCount, 5);
+    assert.equal(summary.errorCount, 1);
+    assert.equal(summary.incompleteCount, 1);
+    assert.equal(summary.totalEstTokens, 1100);
+    assert.equal(summary.hookLatency.p50Ms, 12);
+    assert.equal(summary.toolLatency.p50Ms, 15);
+    assert.equal(summary.toolLatency.p95Ms, 100);
+    assert.equal(summary.byTool.length, 2);
+    assert.equal(summary.byDay.length, 7);
+
+    clearTelemetryEvents(tmpDir);
+    assert.equal(readTelemetryEvents(tmpDir, 50).length, 0);
+  }));
+
+test("dashboard tools CRUD entries, search without polluting telemetry, and return structured state", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    fs.mkdirSync(path.join(dataDir, "brain"), { recursive: true });
+
+    // Empty launch `{}`
+    const init = executeToolResult("memory_dashboard", {}, { dataDir, boardsHome });
+    assert.equal(init.isError, false);
+    assert.ok(init.structuredContent);
+    const initState = init.structuredContent as Record<string, unknown>;
+    assert.ok(Array.isArray(initState.boards));
+    assert.ok(initState.archive && typeof initState.archive === "object");
+    assert.ok(initState.backends && typeof initState.backends === "object");
+    assert.ok(initState.baselineTokens && typeof initState.baselineTokens === "object");
+    assert.ok(initState.telemetry && typeof initState.telemetry === "object");
+
+    // Save entry via dashboard_save_entry
+    const saveRes = executeToolResult(
+      "dashboard_save_entry",
+      {
+        scopeKey: "global",
+        key: "style-guide",
+        title: "Style Guide",
+        body: "Prefer strict TypeScript.",
+      },
+      { dataDir, boardsHome },
+    );
+    assert.equal(saveRes.isError, false);
+    const savedState = (saveRes.structuredContent as { state: { totalEntries: number; boards: Array<{ scopeKey: string; entries: Array<{ key: string; revision: string }> }> } }).state;
+    assert.equal(savedState.totalEntries, 1);
+    const globalBoard = savedState.boards.find((b) => b.scopeKey === "global");
+    assert.ok(globalBoard);
+    const rev = globalBoard.entries.find((e) => e.key === "style-guide")?.revision;
+    assert.ok(rev);
+
+    // Search playground should succeed and NOT record telemetry
+    const searchRes = executeToolResult(
+      "dashboard_search",
+      { query: "nonexistent-needle", allScopes: true },
+      { dataDir, boardsHome },
+    );
+    assert.equal(searchRes.isError, false);
+    assert.ok(typeof (searchRes.structuredContent as { durationMs?: number }).durationMs === "number");
+
+    // Delete entry via dashboard_delete_entry
+    const delRes = executeToolResult(
+      "dashboard_delete_entry",
+      { scopeKey: "global", key: "style-guide", expectedRevision: rev },
+      { dataDir, boardsHome },
+    );
+    assert.equal(delRes.isError, false);
+    const afterDelState = (delRes.structuredContent as { state: { totalEntries: number } }).state;
+    assert.equal(afterDelState.totalEntries, 0);
+
+    // Verify none of the dashboard_* calls polluted telemetry
+    assert.equal(readTelemetryEvents(boardsHome, 100).length, 0);
+
+    // Core tool call SHOULD record telemetry
+    const coreRes = executeToolResult("board_read", { scope: "global" }, { dataDir, boardsHome });
+    assert.equal(coreRes.isError, false);
+    assert.equal(readTelemetryEvents(boardsHome, 100).length, 1);
+
+    // Clear telemetry via dashboard_clear_telemetry
+    const clearRes = executeToolResult("dashboard_clear_telemetry", {}, { dataDir, boardsHome });
+    assert.equal(clearRes.isError, false);
+    assert.equal(readTelemetryEvents(boardsHome, 100).length, 0);
+  }));
+
+test("MCP stdio server advertises resources capability and serves ui://agy-recall/dashboard.html", async () => {
+  const mcpServerPath = path.resolve(process.cwd(), "dist", "mcp-server.mjs");
+  const child = spawn(process.execPath, ["--no-warnings=ExperimentalWarning", mcpServerPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const responses: Array<{ id: number | null; result?: Record<string, unknown>; error?: { code: number; message: string } }> = [];
+  let buf = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buf += chunk;
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) responses.push(JSON.parse(line));
+      nl = buf.indexOf("\n");
+    }
+  });
+
+  const send = (obj: unknown) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+  send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } });
+  send({ jsonrpc: "2.0", id: 2, method: "resources/list" });
+  send({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: DASHBOARD_RESOURCE_URI } });
+  send({ jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "ui://agy-recall/missing.html" } });
+  child.stdin.end();
+
+  await new Promise((resolve) => child.on("close", resolve));
+
+  assert.equal(responses.length, 4);
+  const initCaps = (responses[0]?.result?.capabilities ?? {}) as Record<string, unknown>;
+  assert.ok(initCaps.resources, "initialize must advertise resources capability");
+
+  const resources = (responses[1]?.result?.resources ?? []) as Array<{ uri: string; mimeType: string }>;
+  assert.equal(resources.length, 1);
+  assert.equal(resources[0]?.uri, DASHBOARD_RESOURCE_URI);
+  assert.equal(resources[0]?.mimeType, DASHBOARD_MIME_TYPE);
+
+  const contents = (responses[2]?.result?.contents ?? []) as Array<{ uri: string; mimeType: string; text: string }>;
+  assert.equal(contents.length, 1);
+  assert.equal(contents[0]?.uri, DASHBOARD_RESOURCE_URI);
+  assert.equal(contents[0]?.mimeType, DASHBOARD_MIME_TYPE);
+  assert.ok(contents[0]!.text.includes("<!doctype html>"));
+  assert.ok(contents[0]!.text.length < 10 * 1024 * 1024);
+
+  assert.equal(responses[3]?.error?.code, -32002);
+});
+
+test("multi-folder projects auto-label from common parent and dashboard_rename_scope persists custom labels", () =>
+  withTempDir(async (tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    // Unit checks for common parent computation
+    assert.equal(
+      computeCommonWorkspaceParentLabel([
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/rfc",
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/xrds",
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/docs",
+      ]),
+      "crossplane-project",
+    );
+    assert.equal(
+      computeCommonWorkspaceParentLabel([
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/rfc",
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/xrds",
+        "/Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/docs",
+        "/Users/alice/OneDrive/Performance Reviews",
+      ]),
+      "crossplane-project",
+    );
+    assert.equal(
+      computeCommonWorkspaceParentLabel([
+        "/Users/alice/Projects/app-a",
+        "/Users/alice/Projects/app-b",
+      ]),
+      "",
+    );
+    assert.equal(
+      computeCommonWorkspaceParentLabel([
+        "/Users/alice/GitLab/gitlab.servicenow.net/repo-a",
+        "/Users/alice/GitLab/gitlab.servicenow.net/repo-b",
+      ]),
+      "",
+    );
+
+    // Build a real conversation_summaries.db if node:sqlite is available
+    let hasSqlite = false;
+    try {
+      const sqliteMod = await import("node:sqlite");
+      if (typeof sqliteMod.DatabaseSync === "function") {
+        hasSqlite = true;
+        const db = new sqliteMod.DatabaseSync(path.join(dataDir, "conversation_summaries.db"));
+        db.exec(`
+          CREATE TABLE conversation_summaries (
+            conversation_id TEXT,
+            title TEXT,
+            preview TEXT,
+            step_count INTEGER,
+            last_modified_time TEXT,
+            workspace_uris TEXT,
+            status TEXT,
+            project_id TEXT,
+            app_data_dir TEXT,
+            not_fully_idle INTEGER,
+            parent_conversation_id TEXT,
+            nesting_depth INTEGER,
+            last_user_input_time TEXT
+          );
+        `);
+        const uris = JSON.stringify([
+          "file:///Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/rfc",
+          "file:///Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/xrds",
+          "file:///Users/alice/GitLab/gitlab.servicenow.net/crossplane-project/docs",
+        ]);
+        db.prepare(
+          "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(
+          "11111111-1111-1111-1111-111111111111",
+          "Test Crossplane",
+          "Preview",
+          10,
+          new Date().toISOString(),
+          uris,
+          "IDLE",
+          "90ab9ed6-0bbd-4b1c-9e0f-1ab03ac6fef3",
+          "antigravity",
+          0,
+          "",
+          0,
+          new Date().toISOString(),
+        );
+        db.close();
+      }
+    } catch {
+      hasSqlite = false;
+    }
+
+    if (!hasSqlite) return;
+
+    const scopeKey = "project/90ab9ed6-0bbd-4b1c-9e0f-1ab03ac6fef3";
+    const initial = executeToolResult("dashboard_get_state", {}, { dataDir, boardsHome });
+    const initProjects = (initial.structuredContent as {
+      archive: { projects: Array<{ scopeKey: string; label: string; workspaces: string[]; hasCustomLabel: boolean }> };
+    }).archive.projects;
+    const cp = initProjects.find((p) => p.scopeKey === scopeKey);
+    assert.ok(cp);
+    assert.equal(cp.label, "crossplane-project");
+    assert.deepEqual(cp.workspaces, ["rfc", "xrds", "docs"]);
+    assert.equal(cp.hasCustomLabel, false);
+
+    // Save a board entry so we can verify board labels stay in sync with custom overrides
+    executeToolResult("dashboard_save_entry", { scopeKey, key: "notes", body: "hello" }, { dataDir, boardsHome });
+
+    // Rename via app-only tool
+    const renamed = executeToolResult(
+      "dashboard_rename_scope",
+      { scopeKey, label: "Crossplane" },
+      { dataDir, boardsHome },
+    );
+    assert.equal(renamed.isError, false);
+    assert.equal(loadScopeLabels(boardsHome)[scopeKey], "Crossplane");
+    const renState = (renamed.structuredContent as {
+      state: {
+        archive: { projects: Array<{ scopeKey: string; label: string; hasCustomLabel: boolean }> };
+        boards: Array<{ scopeKey: string; label: string }>;
+      };
+    }).state;
+    assert.equal(renState.archive.projects.find((p) => p.scopeKey === scopeKey)?.label, "Crossplane");
+    assert.equal(renState.archive.projects.find((p) => p.scopeKey === scopeKey)?.hasCustomLabel, true);
+    assert.equal(renState.boards.find((b) => b.scopeKey === scopeKey)?.label, "Crossplane");
+
+    // Reset back to auto-detected label
+    const reset = executeToolResult(
+      "dashboard_rename_scope",
+      { scopeKey, label: "" },
+      { dataDir, boardsHome },
+    );
+    assert.equal(reset.isError, false);
+    assert.equal(loadScopeLabels(boardsHome)[scopeKey], undefined);
+    const resetState = (reset.structuredContent as {
+      state: {
+        archive: { projects: Array<{ scopeKey: string; label: string; hasCustomLabel: boolean }> };
+        boards: Array<{ scopeKey: string; label: string }>;
+      };
+    }).state;
+    assert.equal(resetState.archive.projects.find((p) => p.scopeKey === scopeKey)?.label, "crossplane-project");
+    assert.equal(resetState.archive.projects.find((p) => p.scopeKey === scopeKey)?.hasCustomLabel, false);
+    assert.equal(resetState.boards.find((b) => b.scopeKey === scopeKey)?.label, "crossplane-project");
+
+    // Ensure rename tool did NOT pollute telemetry
+    assert.equal(readTelemetryEvents(boardsHome, 50).length, 0);
+  }));
