@@ -4,9 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { detectSecretPattern } from "../src/board.js";
+import { boardPostResult, boardReadResult, detectSecretPattern, parseBoardEntryFile, serializeBoardEntry } from "../src/board.js";
 import { DASHBOARD_MIME_TYPE, DASHBOARD_RESOURCE_URI, computeCommonWorkspaceParentLabel, loadScopeLabels } from "../src/dashboard.js";
+import { getFtsIndexStats } from "../src/fts-index.js";
 import { searchSessionsResult } from "../src/search.js";
+import { renderBoardSnapshotSection } from "../src/snapshot.js";
 import {
   clearTelemetryEvents,
   estimateTokens,
@@ -551,4 +553,157 @@ test("regex search, unscoped IDE bucket, and dashboard_read_session work without
     assert.ok(typeof sc.durationMs === "number");
     assert.ok(sc.estTokens > 0);
     assert.equal(readTelemetryEvents(boardsHome, 50).length, 0);
+  }));
+
+test("mode='bm25' stems queries with Porter FTS5, supports relaxed OR, and updates incrementally", () =>
+  withTempDir(async (tmpDir) => {
+    const prevHome = process.env.AGY_RECALL_HOME;
+    const prevFts = process.env.AGY_RECALL_FTS;
+    process.env.AGY_RECALL_HOME = path.join(tmpDir, "recall-home");
+    delete process.env.AGY_RECALL_FTS;
+    try {
+      let hasSqlite = false;
+      try {
+        const mod = await import("node:sqlite");
+        hasSqlite = typeof mod.DatabaseSync === "function";
+      } catch {
+        hasSqlite = false;
+      }
+      if (!hasSqlite) return;
+
+      const dataDir = path.join(tmpDir, "data");
+      const sid = "44444444-4444-4444-4444-444444444444";
+      const logsDir = path.join(dataDir, "brain", sid, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      const transcriptPath = path.join(logsDir, "transcript.jsonl");
+      fs.writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: new Date().toISOString(),
+          content: "<USER_REQUEST>Deploying webhooks caused timeout failures</USER_REQUEST>",
+        })}\n${JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: new Date().toISOString(),
+          content: "Fixed webhook retry timeout configuration.",
+        })}\n`,
+        "utf8",
+      );
+
+      // Porter stemming: "deploy webhook" matches "Deploying webhooks"
+      const stemmed = searchSessionsResult({
+        dataDir,
+        mode: "bm25",
+        query: "deploy webhook",
+        allScopes: true,
+      });
+      assert.equal(stemmed.isError, false);
+      assert.ok(stemmed.text.includes("44444444"), stemmed.text);
+      assert.ok(stemmed.text.includes("BM25 stemmed match"), stemmed.text);
+
+      // Relaxed OR fallback when one term does not exist
+      const relaxed = searchSessionsResult({
+        dataDir,
+        mode: "bm25",
+        query: "webhook nonexistentword",
+        allScopes: true,
+      });
+      assert.equal(relaxed.isError, false);
+      assert.ok(relaxed.text.includes("44444444"), relaxed.text);
+      assert.ok(relaxed.text.includes("BM25 relaxed OR match"), relaxed.text);
+
+      const stats = getFtsIndexStats();
+      assert.equal(stats.available, true);
+      assert.equal(stats.indexedSessions, 1);
+      assert.ok(stats.sizeBytes > 0);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_RECALL_HOME;
+      else process.env.AGY_RECALL_HOME = prevHome;
+      if (prevFts === undefined) delete process.env.AGY_RECALL_FTS;
+      else process.env.AGY_RECALL_FTS = prevFts;
+    }
+  }));
+
+test("blackboard ttlDays/expiresAt hides expired handoffs and prunes them cleanly", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    fs.mkdirSync(path.join(dataDir, "brain"), { recursive: true });
+    const scope = { kind: "global" as const };
+
+    // Create active entry with TTL 7 days
+    const activePost = boardPostResult({
+      scope,
+      key: "active-handoff",
+      body: "Continue refactoring auth middleware.",
+      ttlDays: 7,
+      boardsHome,
+    });
+    assert.equal(activePost.isError, false);
+    assert.ok(activePost.text.includes("Expires:"), activePost.text);
+
+    // Clear TTL with ttlDays: 0
+    const parsedActive = parseBoardEntryFile(
+      path.join(boardsHome, "boards", "global", "entries", "active-handoff.md"),
+      scope,
+    )!;
+    assert.ok(parsedActive.expiresAt !== undefined);
+    const clearedPost = boardPostResult({
+      scope,
+      key: "active-handoff",
+      body: "Permanent rule now.",
+      ttlDays: 0,
+      expectedRevision: parsedActive.revision,
+      boardsHome,
+    });
+    assert.equal(clearedPost.isError, false);
+    const parsedCleared = parseBoardEntryFile(
+      path.join(boardsHome, "boards", "global", "entries", "active-handoff.md"),
+      scope,
+    )!;
+    assert.equal(parsedCleared.expiresAt, undefined);
+
+    // Write an already-expired handoff entry directly
+    const expiredPath = path.join(boardsHome, "boards", "global", "entries", "old-handoff.md");
+    fs.mkdirSync(path.dirname(expiredPath), { recursive: true });
+    fs.writeFileSync(
+      expiredPath,
+      serializeBoardEntry({
+        key: "old-handoff",
+        title: "Old Handoff",
+        body: "Temporary note from last week.",
+        updatedAt: Date.now() - 10 * 86_400_000,
+        expiresAt: Date.now() - 86_400_000,
+      }),
+      "utf8",
+    );
+
+    // SessionStart snapshot must exclude expired entries
+    const snap = renderBoardSnapshotSection(scope, boardsHome);
+    assert.equal(snap.entryCount, 1);
+    assert.ok(snap.text.includes("active-handoff"));
+    assert.ok(!snap.text.includes("old-handoff"));
+
+    // Default board_read hides expired entries; includeExpired=true shows them
+    const defaultRead = boardReadResult({ scope, boardsHome });
+    assert.ok(defaultRead.text.includes("active-handoff"));
+    assert.ok(!defaultRead.text.includes("old-handoff"));
+    assert.ok(defaultRead.text.includes("1 expired entry/entries hidden"));
+
+    const allRead = boardReadResult({ scope, includeExpired: true, boardsHome });
+    assert.ok(allRead.text.includes("old-handoff"));
+    assert.ok(allRead.text.includes("EXPIRED"));
+
+    // Dashboard reports expired count and dashboard_prune_expired removes only expired entries
+    const pruneRes = executeToolResult("dashboard_prune_expired", {}, { dataDir, boardsHome });
+    assert.equal(pruneRes.isError, false);
+    const pruneSc = pruneRes.structuredContent as {
+      prunedCount: number;
+      state: { totalEntries: number; totalExpiredEntries: number };
+    };
+    assert.equal(pruneSc.prunedCount, 1);
+    assert.equal(pruneSc.state.totalEntries, 1);
+    assert.equal(pruneSc.state.totalExpiredEntries, 0);
   }));

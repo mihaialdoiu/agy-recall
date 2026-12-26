@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadBoardEntries } from "./board.js";
+import { isBoardEntryExpired, loadBoardEntries } from "./board.js";
+import { getFtsIndexStats, type FtsIndexStats } from "./fts-index.js";
 import {
   formatScopeKey,
   getNodeSqliteCtor,
@@ -69,6 +70,8 @@ export interface DashboardBoardEntry {
   body: string;
   revision: string;
   updatedAt: number;
+  expiresAt?: number;
+  isExpired: boolean;
   bytes: number;
   estTokens: number;
   source?: BoardSourceRef;
@@ -83,6 +86,7 @@ export interface DashboardBoardSummary {
   dirName: string;
   editable: boolean;
   entryCount: number;
+  expiredCount: number;
   totalBytes: number;
   estTokens: number;
   snapshotMode: "empty" | "inline" | "index";
@@ -243,6 +247,7 @@ export interface DashboardState {
   currentScope: string;
   inlineBoardCapBytes: number;
   totalEntries: number;
+  totalExpiredEntries: number;
   boards: DashboardBoardSummary[];
   archive: {
     totalSessions: number;
@@ -254,6 +259,7 @@ export interface DashboardState {
     nodeVersion: string;
     sqliteBackend: string;
     rgAvailable: boolean;
+    ftsIndex: FtsIndexStats;
   };
   baselineTokens: DashboardBaselineTokens;
   telemetry: TelemetrySummary & { recentEvents: TelemetryEvent[] };
@@ -535,16 +541,20 @@ export function collectDashboardState(
     if (seenDirs.has(dirName)) return;
     seenDirs.add(dirName);
 
+    const now = Date.now();
     const scopeKey = formatScopeKey(scope);
     const rawEntries = loadBoardEntries(scope, boardsHome);
     const mappedEntries: DashboardBoardEntry[] = rawEntries.map((e) => {
       const bytes = Buffer.byteLength(e.body, "utf8");
+      const isExpired = isBoardEntryExpired(e, now);
       return {
         key: e.key,
         title: e.title,
         body: e.body,
         revision: e.revision,
         updatedAt: e.updatedAt,
+        ...(e.expiresAt !== undefined ? { expiresAt: e.expiresAt } : {}),
+        isExpired,
         bytes,
         estTokens: estimateTokens(bytes),
         ...(e.source ? { source: e.source } : {}),
@@ -553,16 +563,19 @@ export function collectDashboardState(
         scopeLabel: label,
       };
     });
-    const totalBytes = mappedEntries.reduce((acc, e) => acc + e.bytes, 0);
+    const activeEntries = mappedEntries.filter((e) => !e.isExpired);
+    const expiredCount = mappedEntries.length - activeEntries.length;
+    const totalBytes = activeEntries.reduce((acc, e) => acc + e.bytes, 0);
     boards.push({
       scopeKey,
       label,
       dirName,
       editable: parseExplicitScopeKey(scopeKey) !== null,
       entryCount: mappedEntries.length,
+      expiredCount,
       totalBytes,
       estTokens: estimateTokens(totalBytes),
-      snapshotMode: computeSnapshotMode(mappedEntries.length, totalBytes),
+      snapshotMode: computeSnapshotMode(activeEntries.length, totalBytes),
       entries: mappedEntries,
     });
   };
@@ -605,6 +618,7 @@ export function collectDashboardState(
   });
 
   const totalEntries = boards.reduce((acc, b) => acc + b.entryCount, 0);
+  const totalExpiredEntries = boards.reduce((acc, b) => acc + b.expiredCount, 0);
   const events = readTelemetryEvents(boardsHome, 500);
   const summary = summarizeTelemetry(events);
 
@@ -614,6 +628,7 @@ export function collectDashboardState(
     currentScope,
     inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
     totalEntries,
+    totalExpiredEntries,
     boards,
     archive: {
       totalSessions: catalog.length,
@@ -625,6 +640,7 @@ export function collectDashboardState(
       nodeVersion: process.version,
       sqliteBackend: getNodeSqliteCtor() ? "node:sqlite" : "sqlite3 / fallback",
       rgAvailable: probeRgAvailable(),
+      ftsIndex: getFtsIndexStats(boardsHome),
     },
     baselineTokens: computeBaselineTokens(pluginRoot, toolDefs),
     telemetry: {

@@ -1,4 +1,4 @@
-import { loadBoardEntries } from "./board.js";
+import { isBoardEntryExpired, loadBoardEntries } from "./board.js";
 import {
   formatScopeKey,
   inferDataDirFromTranscriptPath,
@@ -117,7 +117,7 @@ export function renderBoardSnapshotSection(
 
   const projectEntries = loadBoardEntries(scope, boardsHome);
   const globalEntries = scope.kind === "global" ? [] : loadBoardEntries({ kind: "global" }, boardsHome);
-  const entries = [...projectEntries, ...globalEntries];
+  const entries = [...projectEntries, ...globalEntries].filter((e) => !isBoardEntryExpired(e, now));
 
   if (entries.length === 0) {
     const text = "Project board: empty.";

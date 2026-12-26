@@ -440,12 +440,16 @@ function parseYamlScalar(raw) {
   }
   return s;
 }
+function isBoardEntryExpired(entry, now = Date.now()) {
+  return typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt <= now;
+}
 function computeBoardRevision(entry) {
   const canonical = JSON.stringify({
     key: entry.key,
     title: entry.title,
     body: entry.body,
     updatedAt: entry.updatedAt,
+    ...entry.expiresAt !== void 0 ? { expiresAt: entry.expiresAt } : {},
     source: entry.source || null
   });
   return crypto2.createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 12);
@@ -464,6 +468,7 @@ function parseBoardEntryFile(filePath, scope) {
   let key = slug;
   let title = "";
   let updatedAt = Math.floor(st.mtimeMs || Date.now());
+  let expiresAt;
   let sourceClient = "cli";
   let sourceSession = "";
   let sourceStep;
@@ -486,6 +491,9 @@ function parseBoardEntryFile(filePath, scope) {
         } else if (k === "updatedAt") {
           const parsed = Date.parse(parseYamlScalar(v));
           if (!Number.isNaN(parsed)) updatedAt = parsed;
+        } else if (k === "expiresAt") {
+          const parsed = Date.parse(parseYamlScalar(v));
+          if (!Number.isNaN(parsed)) expiresAt = parsed;
         } else if (k === "sourceClient") {
           const c = parseYamlScalar(v);
           if (c === "app" || c === "cli" || c === "ide" || c === "custom") sourceClient = c;
@@ -499,13 +507,14 @@ function parseBoardEntryFile(filePath, scope) {
     }
   }
   const source = sourceSession ? { client: sourceClient, conversationId: sourceSession, ...sourceStep !== void 0 ? { step: sourceStep } : {} } : void 0;
-  const revision = computeBoardRevision({ key, title, body, updatedAt, source });
+  const revision = computeBoardRevision({ key, title, body, updatedAt, expiresAt, source });
   return {
     key,
     title,
     body,
     revision,
     updatedAt,
+    ...expiresAt !== void 0 ? { expiresAt } : {},
     scope,
     source,
     filePath
@@ -1163,7 +1172,7 @@ function renderBoardSnapshotSection(scope, boardsHome = resolveBoardsHome(), now
   }
   const projectEntries = loadBoardEntries(scope, boardsHome);
   const globalEntries = scope.kind === "global" ? [] : loadBoardEntries({ kind: "global" }, boardsHome);
-  const entries = [...projectEntries, ...globalEntries];
+  const entries = [...projectEntries, ...globalEntries].filter((e) => !isBoardEntryExpired(e, now));
   if (entries.length === 0) {
     const text = "Project board: empty.";
     return { text, mode: "empty", entryCount: 0, renderedBytes: Buffer.byteLength(text, "utf8") };

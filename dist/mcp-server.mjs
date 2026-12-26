@@ -638,12 +638,16 @@ function parseYamlScalar(raw) {
   }
   return s;
 }
+function isBoardEntryExpired(entry, now = Date.now()) {
+  return typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt <= now;
+}
 function computeBoardRevision(entry) {
   const canonical = JSON.stringify({
     key: entry.key,
     title: entry.title,
     body: entry.body,
     updatedAt: entry.updatedAt,
+    ...entry.expiresAt !== void 0 ? { expiresAt: entry.expiresAt } : {},
     source: entry.source || null
   });
   return crypto2.createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 12);
@@ -656,6 +660,9 @@ function serializeBoardEntry(entry) {
     `title: ${yamlScalar(entry.title)}`,
     `updatedAt: ${yamlScalar(new Date(entry.updatedAt).toISOString())}`
   ];
+  if (typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt > 0) {
+    lines.push(`expiresAt: ${yamlScalar(new Date(entry.expiresAt).toISOString())}`);
+  }
   if (entry.source?.conversationId) {
     lines.push(`sourceClient: ${yamlScalar(entry.source.client)}`);
     lines.push(`sourceSession: ${yamlScalar(entry.source.conversationId)}`);
@@ -680,6 +687,7 @@ function parseBoardEntryFile(filePath, scope) {
   let key = slug;
   let title = "";
   let updatedAt = Math.floor(st.mtimeMs || Date.now());
+  let expiresAt;
   let sourceClient = "cli";
   let sourceSession = "";
   let sourceStep;
@@ -702,6 +710,9 @@ function parseBoardEntryFile(filePath, scope) {
         } else if (k === "updatedAt") {
           const parsed = Date.parse(parseYamlScalar(v));
           if (!Number.isNaN(parsed)) updatedAt = parsed;
+        } else if (k === "expiresAt") {
+          const parsed = Date.parse(parseYamlScalar(v));
+          if (!Number.isNaN(parsed)) expiresAt = parsed;
         } else if (k === "sourceClient") {
           const c = parseYamlScalar(v);
           if (c === "app" || c === "cli" || c === "ide" || c === "custom") sourceClient = c;
@@ -715,13 +726,14 @@ function parseBoardEntryFile(filePath, scope) {
     }
   }
   const source = sourceSession ? { client: sourceClient, conversationId: sourceSession, ...sourceStep !== void 0 ? { step: sourceStep } : {} } : void 0;
-  const revision = computeBoardRevision({ key, title, body, updatedAt, source });
+  const revision = computeBoardRevision({ key, title, body, updatedAt, expiresAt, source });
   return {
     key,
     title,
     body,
     revision,
     updatedAt,
+    ...expiresAt !== void 0 ? { expiresAt } : {},
     scope,
     source,
     filePath
@@ -752,8 +764,9 @@ function formatBoardEntryBlock(entry, includeScopeBadge = false) {
   const titlePart = entry.title && entry.title !== entry.key ? ` \u2014 ${entry.title}` : "";
   const srcPart = entry.source?.conversationId ? ` \xB7 from ${entry.source.conversationId.slice(0, 8)}${entry.source.step !== void 0 ? `#${entry.source.step}` : ""}` : "";
   const iso = new Date(entry.updatedAt).toISOString().slice(0, 16).replace("T", " ");
+  const expPart = entry.expiresAt !== void 0 ? isBoardEntryExpired(entry) ? " \xB7 EXPIRED" : ` \xB7 expires=${new Date(entry.expiresAt).toISOString().slice(0, 10)}` : "";
   return `## ${entry.key}${scopeTag}${titlePart}
-Meta: rev=${entry.revision} \xB7 updated=${iso}Z${srcPart}
+Meta: rev=${entry.revision} \xB7 updated=${iso}Z${expPart}${srcPart}
 Path: ${entry.filePath}
 ${entry.body}`;
 }
@@ -772,6 +785,13 @@ function boardReadResult(opts) {
     entries = entries.concat(loadBoardEntries({ kind: "global" }, boardsHome));
     entries.sort((a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
   }
+  let hiddenExpired = 0;
+  if (!opts.includeExpired) {
+    const now = Date.now();
+    const active = entries.filter((e) => !isBoardEntryExpired(e, now));
+    hiddenExpired = entries.length - active.length;
+    entries = active;
+  }
   const wantedKeys = (opts.keys || []).map(normalizeBoardKey).filter(Boolean);
   if (wantedKeys.length > 0) {
     const keySet = new Set(wantedKeys);
@@ -786,9 +806,10 @@ function boardReadResult(opts) {
     });
   }
   const scopeLabel = formatScopeKey(opts.scope);
+  const expiredNote = hiddenExpired > 0 ? ` (${hiddenExpired} expired entry/entries hidden; pass includeExpired=true or prune in Dashboard.)` : "";
   if (entries.length === 0) {
     return {
-      text: `Board empty for ${scopeLabel}${wantedKeys.length > 0 ? ` (keys: ${wantedKeys.join(", ")})` : ""}${q ? ` (query: "${opts.query}")` : ""}.`,
+      text: `Board empty for ${scopeLabel}${wantedKeys.length > 0 ? ` (keys: ${wantedKeys.join(", ")})` : ""}${q ? ` (query: "${opts.query}")` : ""}.${expiredNote}`,
       isError: false
     };
   }
@@ -833,6 +854,11 @@ Path: ${entry.filePath}`
     blocks.push(`
 
 (${remaining} more entry/entries omitted at entry boundary; call board_read with offset=${startOffset + shownCount}.)`);
+  }
+  if (expiredNote) {
+    blocks.push(`
+
+${expiredNote.trim()}`);
   }
   return { text: blocks.join(""), isError: false };
 }
@@ -916,21 +942,38 @@ function boardPostResult(opts) {
           isError: true
         };
       }
+      if (opts.ttlDays !== void 0) {
+        if (!Number.isFinite(opts.ttlDays) || opts.ttlDays < 0 || opts.ttlDays > 3650) {
+          return {
+            text: `Error: Invalid ttlDays "${String(opts.ttlDays)}". Use a number between 0 (no expiry) and 3650.`,
+            isError: true
+          };
+        }
+      }
       const title = String(opts.title ?? "").trim() || existing?.title || key;
       const updatedAt = Date.now();
+      let expiresAt;
+      if (opts.ttlDays !== void 0) {
+        expiresAt = opts.ttlDays > 0 ? updatedAt + Math.round(opts.ttlDays * 864e5) : void 0;
+      } else {
+        expiresAt = existing?.expiresAt;
+      }
       const serialized = serializeBoardEntry({
         key,
         title,
         body,
         updatedAt,
+        expiresAt,
         source: opts.source
       });
       writeFileAtomic(entryPath, serialized);
       const saved = parseBoardEntryFile(entryPath, opts.scope);
       const verb = existing ? "Updated" : "Created";
+      const expLine = saved.expiresAt !== void 0 ? `
+Expires: ${new Date(saved.expiresAt).toISOString()}` : "";
       return {
         text: `${verb} board key "${saved.key}" in ${scopeLabel}
-Revision: ${saved.revision}
+Revision: ${saved.revision}${expLine}
 Path: ${saved.filePath}`,
         isError: false
       };
@@ -941,6 +984,46 @@ Path: ${saved.filePath}`,
       isError: true
     };
   }
+}
+function pruneExpiredBoardEntries(boardsHome = resolveBoardsHome(), now = Date.now()) {
+  const boardsRoot = path2.join(resolveBoardsHome(boardsHome), "boards");
+  const prunedKeys = [];
+  if (!fs2.existsSync(boardsRoot)) {
+    return { prunedCount: 0, prunedKeys };
+  }
+  let boardDirs;
+  try {
+    boardDirs = fs2.readdirSync(boardsRoot).filter((d) => !d.startsWith("."));
+  } catch {
+    return { prunedCount: 0, prunedKeys };
+  }
+  for (const dirName of boardDirs) {
+    const entriesDir = path2.join(boardsRoot, dirName, "entries");
+    let files;
+    try {
+      files = fs2.readdirSync(entriesDir).filter((f) => f.endsWith(".md") && !f.startsWith("."));
+    } catch {
+      continue;
+    }
+    for (const fileName of files) {
+      const key = path2.basename(fileName, ".md");
+      if (!isValidBoardKey(key)) continue;
+      const entryPath = path2.join(entriesDir, fileName);
+      const parsed = parseBoardEntryFile(entryPath, { kind: "global" });
+      if (!parsed || !isBoardEntryExpired(parsed, now)) continue;
+      try {
+        withPerKeyLock(entriesDir, key, () => {
+          const recheck = fs2.existsSync(entryPath) ? parseBoardEntryFile(entryPath, { kind: "global" }) : null;
+          if (recheck && isBoardEntryExpired(recheck, now)) {
+            fs2.unlinkSync(entryPath);
+            prunedKeys.push(`${dirName}/${key}`);
+          }
+        });
+      } catch {
+      }
+    }
+  }
+  return { prunedCount: prunedKeys.length, prunedKeys };
 }
 function migrateLegacyNotes(opts) {
   const details = [];
@@ -1046,10 +1129,14 @@ function migrateLegacyNotes(opts) {
 // src/dashboard.ts
 import { execFileSync as execFileSync3 } from "node:child_process";
 import crypto4 from "node:crypto";
-import fs5 from "node:fs";
+import fs7 from "node:fs";
 import os2 from "node:os";
-import path5 from "node:path";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
+
+// src/fts-index.ts
+import fs5 from "node:fs";
+import path5 from "node:path";
 
 // src/store.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -2582,14 +2669,550 @@ ${slicedBody}`;
 ${chunk.trimEnd()}${footer}`, safeMaxChars), isError: false };
 }
 
+// src/stream.ts
+import fs4 from "node:fs";
+import path4 from "node:path";
+var CHUNK_BYTES = 64 * 1024;
+function createScanBudget(maxScanBytes = 32 * 1024 * 1024, maxScanMs = 2500) {
+  return {
+    maxScanBytes,
+    maxScanMs,
+    startedAtMs: Date.now(),
+    bytesRead: 0,
+    sessionsScanned: 0,
+    incomplete: false,
+    reason: ""
+  };
+}
+function checkScanBudget(budget) {
+  if (!budget) return true;
+  if (budget.incomplete) return false;
+  if (budget.bytesRead >= budget.maxScanBytes) {
+    budget.incomplete = true;
+    budget.reason = `byte budget (${Math.round(budget.maxScanBytes / (1024 * 1024))} MB) reached`;
+    return false;
+  }
+  if (Date.now() - budget.startedAtMs >= budget.maxScanMs) {
+    budget.incomplete = true;
+    budget.reason = `time budget (${budget.maxScanMs} ms) reached`;
+    return false;
+  }
+  return true;
+}
+function streamJsonlFromOffset(filePath, startOffset, onLine, budget) {
+  let fd = null;
+  try {
+    fd = fs4.openSync(filePath, "r");
+    const st = fs4.fstatSync(fd);
+    const size = st.size;
+    const mtimeMs = st.mtimeMs;
+    let pos = Math.max(0, startOffset);
+    if (pos >= size) {
+      return { newOffset: size, eof: true, size, mtimeMs, ioError: false };
+    }
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let carryParts = [];
+    let carryLen = 0;
+    let consumedBytes = pos;
+    while (pos < size) {
+      if (budget && !checkScanBudget(budget)) {
+        return { newOffset: consumedBytes, eof: false, size, mtimeMs, ioError: false };
+      }
+      const remainingBudget = budget ? Math.max(1, budget.maxScanBytes - budget.bytesRead) : CHUNK_BYTES;
+      const toRead = Math.min(CHUNK_BYTES, size - pos, remainingBudget);
+      const n = fs4.readSync(fd, buf, 0, toRead, pos);
+      if (n <= 0) break;
+      pos += n;
+      if (budget) budget.bytesRead += n;
+      const slice = buf.subarray(0, n);
+      let segStart = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (slice[i] === 10) {
+          let lineBuf;
+          const tailSlice = slice.subarray(segStart, i);
+          if (carryLen > 0) {
+            carryParts.push(tailSlice);
+            lineBuf = Buffer.concat(carryParts, carryLen + tailSlice.length);
+            carryParts = [];
+            carryLen = 0;
+          } else {
+            lineBuf = tailSlice;
+          }
+          consumedBytes += lineBuf.length + 1;
+          segStart = i + 1;
+          const line = lineBuf.toString("utf8").trim();
+          if (line) onLine(line);
+        }
+      }
+      if (segStart < n) {
+        const rem = Buffer.from(slice.subarray(segStart));
+        carryParts.push(rem);
+        carryLen += rem.length;
+      }
+    }
+    if (carryLen > 0 && pos >= size) {
+      const trailing = Buffer.concat(carryParts, carryLen);
+      const trimmed = trailing.toString("utf8").trim();
+      if (trimmed) {
+        let validJson = false;
+        try {
+          JSON.parse(trimmed);
+          validJson = true;
+        } catch {
+          validJson = false;
+        }
+        if (validJson) {
+          consumedBytes += carryLen;
+          onLine(trimmed);
+        }
+      } else {
+        consumedBytes += carryLen;
+      }
+    }
+    return { newOffset: consumedBytes, eof: pos >= size, size, mtimeMs, ioError: false };
+  } catch (err) {
+    if (budget) {
+      budget.incomplete = true;
+      budget.reason = `I/O read error (${err instanceof Error ? err.message : "read failed"})`;
+    }
+    return { newOffset: startOffset, eof: false, size: 0, mtimeMs: 0, ioError: true };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs4.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function resolveToolPath(rawPath, primaryWorkspace) {
+  const cleaned = String(rawPath || "").trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return { rawPath: "", resolvedPath: "", basename: "" };
+  const isWin = /^[a-zA-Z]:[\\/]/.test(cleaned) || /^[a-zA-Z]:[\\/]/.test(primaryWorkspace);
+  const pathImpl = isWin ? path4.win32 : path4.posix;
+  let resolved = cleaned;
+  if (!pathImpl.isAbsolute(cleaned) && primaryWorkspace) {
+    resolved = pathImpl.resolve(primaryWorkspace, cleaned);
+  } else {
+    resolved = pathImpl.normalize(cleaned);
+  }
+  const normalized = resolved.replace(/\\/g, "/");
+  const basename = path4.posix.basename(normalized);
+  return { rawPath: cleaned, resolvedPath: normalized, basename };
+}
+
+// src/fts-index.ts
+var FTS_STOPWORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "are",
+  "was",
+  "were",
+  "have",
+  "has",
+  "had",
+  "not",
+  "but",
+  "you",
+  "your",
+  "our",
+  "can",
+  "will",
+  "all",
+  "any",
+  "into",
+  "about",
+  "how",
+  "what",
+  "when",
+  "where",
+  "why",
+  "which"
+]);
+function getFtsDbPath(boardsHome = "") {
+  return path5.join(resolveBoardsHome(boardsHome), "search-index.db");
+}
+function openFtsDb(boardsHome = "", createIfMissing = true) {
+  if (process.env.AGY_RECALL_FTS === "0") return null;
+  const DatabaseSync = getNodeSqliteCtor();
+  if (!DatabaseSync) return null;
+  const dbPath = getFtsDbPath(boardsHome);
+  if (!createIfMissing && !fs5.existsSync(dbPath)) return null;
+  try {
+    fs5.mkdirSync(path5.dirname(dbPath), { recursive: true, mode: 448 });
+    const db = new DatabaseSync(dbPath, { timeout: 1e3 });
+    if (typeof db.exec === "function") {
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS indexed_sessions (
+          canonical_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          client TEXT NOT NULL,
+          scope_key TEXT NOT NULL,
+          sig TEXT NOT NULL,
+          updated_ms INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+          canonical_id UNINDEXED,
+          session_id UNINDEXED,
+          source_kind UNINDEXED,
+          role UNINDEXED,
+          step_index UNINDEXED,
+          doc_date UNINDEXED,
+          artifact_path UNINDEXED,
+          artifact_lines UNINDEXED,
+          title,
+          body,
+          tokenize='porter unicode61'
+        );
+      `);
+    }
+    return db;
+  } catch {
+    return null;
+  }
+}
+function fileSig(filePath) {
+  if (!filePath) return "none";
+  try {
+    const st = fs5.statSync(filePath);
+    return `${st.size}:${Math.floor(st.mtimeMs)}`;
+  } catch {
+    return "missing";
+  }
+}
+function computeSessionIndexSig(entry) {
+  const arts = listSessionArtifactFiles(entry.paths.brainDir, { includeMeta: false });
+  const artMaxMtime = arts.reduce((m, a) => a.updatedAt > m ? a.updatedAt : m, 0);
+  const artTotalSize = arts.reduce((s, a) => s + a.size, 0);
+  return [
+    fileSig(entry.paths.transcriptPath),
+    fileSig(entry.paths.transcriptFullPath),
+    fileSig(entry.paths.swarmBoardPath),
+    `${arts.length}:${Math.floor(artMaxMtime)}:${artTotalSize}`,
+    Math.floor(entry.updatedMs),
+    entry.title
+  ].join("|");
+}
+function extractFtsTerms(query) {
+  const matches = String(query || "").toLowerCase().match(/[a-z0-9\u3400-\u9fff]+/g);
+  if (!matches || matches.length === 0) return [];
+  const unique = [];
+  for (const tok of matches) {
+    if (!unique.includes(tok)) unique.push(tok);
+  }
+  const filtered = unique.filter((tok) => !FTS_STOPWORDS.has(tok) && tok.length > 1);
+  const chosen = filtered.length >= 1 ? filtered : unique;
+  return chosen.slice(0, 16);
+}
+function buildCenteredSnippet(text, terms, radius = 95) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const low = clean.toLowerCase();
+  let hitIdx = -1;
+  for (const term of terms) {
+    const idx = low.indexOf(term);
+    if (idx >= 0 && (hitIdx === -1 || idx < hitIdx)) {
+      hitIdx = idx;
+    } else if (hitIdx === -1 && term.length >= 4) {
+      const stem = term.slice(0, Math.max(4, term.length - 2));
+      const stemIdx = low.indexOf(stem);
+      if (stemIdx >= 0) hitIdx = stemIdx;
+    }
+  }
+  if (hitIdx < 0) {
+    return clean.length > radius * 2 ? `${safeSliceChars(clean, radius * 2 - 1)}\u2026` : clean;
+  }
+  const start = Math.max(0, hitIdx - radius);
+  const end = Math.min(clean.length, hitIdx + radius + 35);
+  const prefix = start > 0 ? "\u2026" : "";
+  const suffix = end < clean.length ? "\u2026" : "";
+  let slice = clean.slice(start, end);
+  if (slice.length > 0) {
+    const firstCode = slice.charCodeAt(0);
+    if (firstCode >= 56320 && firstCode <= 57343) {
+      slice = slice.slice(1);
+    }
+  }
+  return `${prefix}${safeSliceChars(slice, slice.length)}${suffix}`;
+}
+function getFtsIndexStats(boardsHome = "") {
+  const dbPath = getFtsDbPath(boardsHome);
+  const available = process.env.AGY_RECALL_FTS !== "0" && getNodeSqliteCtor() !== null;
+  if (!available || !fs5.existsSync(dbPath)) {
+    return { available, indexedSessions: 0, sizeBytes: 0 };
+  }
+  let sizeBytes = 0;
+  try {
+    sizeBytes = fs5.statSync(dbPath).size;
+  } catch {
+    sizeBytes = 0;
+  }
+  const db = openFtsDb(boardsHome, false);
+  if (!db) return { available, indexedSessions: 0, sizeBytes };
+  try {
+    const stmt = db.prepare("SELECT COUNT(*) AS cnt FROM indexed_sessions");
+    const row = typeof stmt.get === "function" ? stmt.get() : void 0;
+    return {
+      available: true,
+      indexedSessions: Number(row?.cnt ?? 0),
+      sizeBytes
+    };
+  } catch {
+    return { available, indexedSessions: 0, sizeBytes };
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+}
+function queryFts(db, matchExpr, eligibleIds, scope, limit = 160) {
+  const conditions = ["docs_fts MATCH ?"];
+  const params = [matchExpr];
+  if (scope !== "all") {
+    const sourceKind = scope === "artifacts" ? "artifact" : scope;
+    conditions.push("source_kind = ?");
+    params.push(sourceKind);
+  }
+  if (eligibleIds.length > 0 && eligibleIds.length <= 400) {
+    conditions.push(`canonical_id IN (${eligibleIds.map(() => "?").join(",")})`);
+    params.push(...eligibleIds);
+  }
+  params.push(limit);
+  const sql = `
+    SELECT canonical_id, session_id, source_kind, role, step_index, doc_date,
+           artifact_path, artifact_lines, title, body,
+           bm25(docs_fts, 2.0, 1.0) AS bm25_score
+    FROM docs_fts
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY bm25_score ASC
+    LIMIT ?
+  `;
+  const stmt = db.prepare(sql);
+  const rows = typeof stmt.all === "function" ? stmt.all(...params) : [];
+  return rows.map((r) => ({
+    canonical_id: String(r.canonical_id ?? ""),
+    session_id: String(r.session_id ?? ""),
+    source_kind: String(r.source_kind ?? ""),
+    role: String(r.role ?? ""),
+    step_index: Number(r.step_index ?? -1),
+    doc_date: String(r.doc_date ?? ""),
+    artifact_path: String(r.artifact_path ?? ""),
+    artifact_lines: Number(r.artifact_lines ?? 0),
+    title: String(r.title ?? ""),
+    body: String(r.body ?? ""),
+    bm25_score: Number(r.bm25_score ?? 0)
+  }));
+}
+function runBm25Search(opts) {
+  const terms = extractFtsTerms(opts.query);
+  if (terms.length === 0) {
+    return {
+      text: `No searchable terms in query "${opts.query}".`,
+      isError: false
+    };
+  }
+  const db = openFtsDb(opts.boardsHome || "", true);
+  if (!db) return null;
+  try {
+    const budget = createScanBudget(opts.maxScanBytes, opts.maxScanMs);
+    const eligibleById = /* @__PURE__ */ new Map();
+    for (const s of opts.eligible) eligibleById.set(s.canonicalId, s);
+    const eligibleIds = [...eligibleById.keys()];
+    const existingSigs = /* @__PURE__ */ new Map();
+    const sigStmt = db.prepare("SELECT canonical_id, sig FROM indexed_sessions");
+    const sigRows = typeof sigStmt.all === "function" ? sigStmt.all() : [];
+    for (const r of sigRows) {
+      existingSigs.set(String(r.canonical_id ?? ""), String(r.sig ?? ""));
+    }
+    const delFtsStmt = db.prepare("DELETE FROM docs_fts WHERE canonical_id = ?");
+    const insFtsStmt = db.prepare(`
+      INSERT INTO docs_fts (
+        canonical_id, session_id, source_kind, role, step_index,
+        doc_date, artifact_path, artifact_lines, title, body
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const upsertMetaStmt = db.prepare(`
+      INSERT INTO indexed_sessions (canonical_id, session_id, client, scope_key, sig, updated_ms)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(canonical_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        client = excluded.client,
+        scope_key = excluded.scope_key,
+        sig = excluded.sig,
+        updated_ms = excluded.updated_ms
+    `);
+    for (const entry of opts.eligible) {
+      const sig = computeSessionIndexSig(entry);
+      if (existingSigs.get(entry.canonicalId) === sig) continue;
+      if (!checkScanBudget(budget)) break;
+      budget.sessionsScanned += 1;
+      const doc = getSearchableSessionDoc(entry, { includeFullTranscript: true, budget });
+      const titleText = `${entry.title} ${entry.preview}`.trim();
+      if (typeof db.exec === "function") db.exec("BEGIN");
+      try {
+        delFtsStmt.run?.(entry.canonicalId);
+        if (titleText) {
+          insFtsStmt.run?.(
+            entry.canonicalId,
+            entry.sessionId,
+            "title",
+            "title",
+            -1,
+            formatShortDate(entry.updatedMs),
+            "",
+            0,
+            titleText,
+            titleText
+          );
+        }
+        for (const msg of doc.messages) {
+          insFtsStmt.run?.(
+            entry.canonicalId,
+            entry.sessionId,
+            msg.role,
+            msg.role,
+            msg.stepIndex,
+            msg.date,
+            "",
+            0,
+            entry.title,
+            msg.text
+          );
+        }
+        for (const art of doc.artifacts) {
+          insFtsStmt.run?.(
+            entry.canonicalId,
+            entry.sessionId,
+            "artifact",
+            `artifact:${art.name}`,
+            -1,
+            formatShortDate(art.updatedAt),
+            art.path,
+            art.lineCount,
+            art.name,
+            art.content
+          );
+        }
+        for (const bm of doc.board) {
+          insFtsStmt.run?.(
+            entry.canonicalId,
+            entry.sessionId,
+            "swarm",
+            `swarm:${bm.agent}`,
+            bm.seq,
+            bm.date,
+            "",
+            0,
+            entry.title,
+            `${bm.agent} ${bm.text}`
+          );
+        }
+        upsertMetaStmt.run?.(
+          entry.canonicalId,
+          entry.sessionId,
+          entry.client,
+          formatScopeKey(entry.scopeKey),
+          sig,
+          Math.floor(entry.updatedMs)
+        );
+        if (typeof db.exec === "function") db.exec("COMMIT");
+      } catch (err) {
+        if (typeof db.exec === "function") {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+          }
+        }
+        throw err;
+      }
+    }
+    const quotedTerms = terms.map((t) => `"${t}"`);
+    const andExpr = quotedTerms.join(" ");
+    let relaxedOr = false;
+    let rows = eligibleIds.length > 0 ? queryFts(db, andExpr, eligibleIds, opts.scope) : [];
+    rows = rows.filter((r) => eligibleById.has(r.canonical_id));
+    if (rows.length === 0 && terms.length >= 2 && eligibleIds.length > 0) {
+      relaxedOr = true;
+      const orExpr = quotedTerms.join(" OR ");
+      rows = queryFts(db, orExpr, eligibleIds, opts.scope).filter((r) => eligibleById.has(r.canonical_id));
+    }
+    const incompleteNote = budget.incomplete ? `INCOMPLETE INDEX (${budget.sessionsScanned} re-indexed, ${(budget.bytesRead / (1024 * 1024)).toFixed(1)} MB; ${budget.reason}; narrow with workspace/sinceDays).` : "";
+    if (rows.length === 0) {
+      const statusLine = incompleteNote ? `
+${incompleteNote}` : `
+Complete BM25 scan (${opts.eligible.length} eligible session(s), ${opts.coverageLabel}).`;
+      return {
+        text: `No past conversations matched "${opts.query}" in mode="bm25" (terms: ${terms.join(", ")}; ${opts.scopeDesc}).${statusLine}`,
+        isError: false
+      };
+    }
+    const now = Date.now();
+    const grouped = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      const entry = eligibleById.get(row.canonical_id);
+      if (!entry) continue;
+      const existing = grouped.get(row.canonical_id);
+      if (!existing) {
+        grouped.set(row.canonical_id, { entry, bestBm25: row.bm25_score, hits: [row] });
+      } else {
+        if (row.bm25_score < existing.bestBm25) existing.bestBm25 = row.bm25_score;
+        if (existing.hits.length < 3) existing.hits.push(row);
+      }
+    }
+    const ranked = [...grouped.values()].sort((a, b) => {
+      const aAge = a.entry.updatedMs > 0 ? Math.max(0, (now - a.entry.updatedMs) / 864e5) : 30;
+      const bAge = b.entry.updatedMs > 0 ? Math.max(0, (now - b.entry.updatedMs) / 864e5) : 30;
+      const aScore = a.bestBm25 - 0.5 / (1 + aAge / 7);
+      const bScore = b.bestBm25 - 0.5 / (1 + bAge / 7);
+      return aScore - bScore;
+    });
+    const top = ranked.slice(0, opts.maxSessions);
+    const modeNote = relaxedOr ? "BM25 relaxed OR match" : "BM25 stemmed match";
+    const lines = [
+      `Search "${opts.query}" \u2014 ${ranked.length} matching conversation(s) (showing top ${top.length}, ${modeNote}, scope=${opts.scope}, ${opts.scopeDesc}):`
+    ];
+    if (incompleteNote) lines.push(incompleteNote);
+    for (const item of top) {
+      const e = item.entry;
+      const wsName = e.workspaces[0] ? formatWorkspaceLabel(e.workspaces[0]) : "";
+      lines.push(
+        `
+### ${e.shortId} \u2014 ${e.title || "(untitled)"} (${formatShortDate(e.updatedMs)}, ${formatRelativeTime(e.updatedMs, now)}${wsName ? `, ${wsName}` : ""}, bm25=${item.bestBm25.toFixed(2)})`
+      );
+      lines.push(`ID: ${e.sessionId}`);
+      for (const h of item.hits) {
+        const stepTag = h.step_index >= 0 ? ` #${h.step_index}` : "";
+        const dateTag = h.doc_date ? ` ${h.doc_date}` : "";
+        const artMeta = h.artifact_path ? ` (${h.artifact_lines} lines, Path: ${h.artifact_path})` : "";
+        lines.push(`- [${h.role}${stepTag}${dateTag}]${artMeta} ${buildCenteredSnippet(h.body, terms)}`);
+      }
+    }
+    return { text: truncateUtf8(lines.join("\n"), opts.maxChars), isError: false };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+}
+
 // src/snapshot.ts
 var INLINE_BOARD_BYTE_CAP = 1536;
 var RECENT_SIBLING_WINDOW_MS = 7 * 24 * 3600 * 1e3;
 
 // src/telemetry.ts
 import crypto3 from "node:crypto";
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 var MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
 var KEEP_LINES_ON_ROTATE = 2e3;
 function estimateTokens(bytes) {
@@ -2597,41 +3220,41 @@ function estimateTokens(bytes) {
   return Math.ceil(bytes / 4);
 }
 function getTelemetryFilePath(boardsHome = "") {
-  return path4.join(resolveBoardsHome(boardsHome), "telemetry.jsonl");
+  return path6.join(resolveBoardsHome(boardsHome), "telemetry.jsonl");
 }
 function rotateTelemetryIfNeeded(filePath) {
   let st;
   try {
-    st = fs4.statSync(filePath);
+    st = fs6.statSync(filePath);
   } catch {
     return;
   }
   if (st.size <= MAX_TELEMETRY_FILE_BYTES) return;
-  const raw = fs4.readFileSync(filePath, "utf8");
+  const raw = fs6.readFileSync(filePath, "utf8");
   const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
   const kept = lines.slice(-KEEP_LINES_ON_ROTATE);
-  const tmpPath = path4.join(
-    path4.dirname(filePath),
+  const tmpPath = path6.join(
+    path6.dirname(filePath),
     `.telemetry.tmp.${process.pid}.${crypto3.randomBytes(6).toString("hex")}`
   );
   let fd = null;
   try {
-    fd = fs4.openSync(tmpPath, "wx", 384);
-    fs4.writeFileSync(fd, kept.length > 0 ? `${kept.join("\n")}
+    fd = fs6.openSync(tmpPath, "wx", 384);
+    fs6.writeFileSync(fd, kept.length > 0 ? `${kept.join("\n")}
 ` : "", "utf8");
-    fs4.fsyncSync(fd);
-    fs4.closeSync(fd);
+    fs6.fsyncSync(fd);
+    fs6.closeSync(fd);
     fd = null;
-    fs4.renameSync(tmpPath, filePath);
+    fs6.renameSync(tmpPath, filePath);
   } catch {
     if (fd !== null) {
       try {
-        fs4.closeSync(fd);
+        fs6.closeSync(fd);
       } catch {
       }
     }
     try {
-      if (fs4.existsSync(tmpPath)) fs4.unlinkSync(tmpPath);
+      if (fs6.existsSync(tmpPath)) fs6.unlinkSync(tmpPath);
     } catch {
     }
   }
@@ -2640,16 +3263,16 @@ function recordTelemetryEvent(event, boardsHome = "") {
   if (process.env.AGY_RECALL_TELEMETRY === "0" || process.env.AGY_MEMORY_TELEMETRY === "0") return;
   try {
     const filePath = getTelemetryFilePath(boardsHome);
-    const dir = path4.dirname(filePath);
-    fs4.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path6.dirname(filePath);
+    fs6.mkdirSync(dir, { recursive: true, mode: 448 });
     rotateTelemetryIfNeeded(filePath);
     const line = `${JSON.stringify(event)}
 `;
-    const fd = fs4.openSync(filePath, "a", 384);
+    const fd = fs6.openSync(filePath, "a", 384);
     try {
-      fs4.writeFileSync(fd, line, "utf8");
+      fs6.writeFileSync(fd, line, "utf8");
     } finally {
-      fs4.closeSync(fd);
+      fs6.closeSync(fd);
     }
   } catch {
   }
@@ -2658,7 +3281,7 @@ function readTelemetryEvents(boardsHome = "", limit = 500) {
   const filePath = getTelemetryFilePath(boardsHome);
   let raw;
   try {
-    raw = fs4.readFileSync(filePath, "utf8");
+    raw = fs6.readFileSync(filePath, "utf8");
   } catch {
     return [];
   }
@@ -2695,8 +3318,8 @@ function readTelemetryEvents(boardsHome = "", limit = 500) {
 function clearTelemetryEvents(boardsHome = "") {
   const filePath = getTelemetryFilePath(boardsHome);
   try {
-    if (fs4.existsSync(filePath)) {
-      fs4.unlinkSync(filePath);
+    if (fs6.existsSync(filePath)) {
+      fs6.unlinkSync(filePath);
     }
   } catch {
   }
@@ -2838,13 +3461,13 @@ var TRIVIAL_PARENT_NAMES = /* @__PURE__ */ new Set([
   "github"
 ]);
 function getScopeLabelsPath(boardsHome = "") {
-  return path5.join(resolveBoardsHome(boardsHome), "scope-labels.json");
+  return path7.join(resolveBoardsHome(boardsHome), "scope-labels.json");
 }
 function loadScopeLabels(boardsHome = "") {
   const filePath = getScopeLabelsPath(boardsHome);
   try {
-    if (!fs5.existsSync(filePath)) return {};
-    const parsed = JSON.parse(fs5.readFileSync(filePath, "utf8"));
+    if (!fs7.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs7.readFileSync(filePath, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out = {};
     for (const [k, v] of Object.entries(parsed)) {
@@ -2859,7 +3482,7 @@ function loadScopeLabels(boardsHome = "") {
 }
 function saveScopeLabel(scopeKey, label, boardsHome = "") {
   const filePath = getScopeLabelsPath(boardsHome);
-  const dir = path5.dirname(filePath);
+  const dir = path7.dirname(filePath);
   const labels = loadScopeLabels(boardsHome);
   const cleaned = String(label || "").trim().slice(0, 80);
   if (cleaned) {
@@ -2867,26 +3490,26 @@ function saveScopeLabel(scopeKey, label, boardsHome = "") {
   } else {
     delete labels[scopeKey];
   }
-  fs5.mkdirSync(dir, { recursive: true, mode: 448 });
-  const tmpPath = path5.join(dir, `.scope-labels.tmp.${process.pid}.${crypto4.randomBytes(6).toString("hex")}`);
+  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = path7.join(dir, `.scope-labels.tmp.${process.pid}.${crypto4.randomBytes(6).toString("hex")}`);
   let fd = null;
   try {
-    fd = fs5.openSync(tmpPath, "wx", 384);
-    fs5.writeFileSync(fd, `${JSON.stringify(labels, null, 2)}
+    fd = fs7.openSync(tmpPath, "wx", 384);
+    fs7.writeFileSync(fd, `${JSON.stringify(labels, null, 2)}
 `, "utf8");
-    fs5.fsyncSync(fd);
-    fs5.closeSync(fd);
+    fs7.fsyncSync(fd);
+    fs7.closeSync(fd);
     fd = null;
-    fs5.renameSync(tmpPath, filePath);
+    fs7.renameSync(tmpPath, filePath);
   } catch (err) {
     if (fd !== null) {
       try {
-        fs5.closeSync(fd);
+        fs7.closeSync(fd);
       } catch {
       }
     }
     try {
-      if (fs5.existsSync(tmpPath)) fs5.unlinkSync(tmpPath);
+      if (fs7.existsSync(tmpPath)) fs7.unlinkSync(tmpPath);
     } catch {
     }
     throw err;
@@ -2905,12 +3528,12 @@ function computeCommonWorkspaceParentLabel(workspaces) {
   const homeLow = homeNorm.toLowerCase();
   const parentCounts = /* @__PURE__ */ new Map();
   for (const ws of unique) {
-    const parent = path5.posix.dirname(ws);
+    const parent = path7.posix.dirname(ws);
     if (!parent || parent === ws) continue;
     const nonEmptyCount = parent.split("/").filter(Boolean).length;
     if (nonEmptyCount < 2) continue;
     if (parent === homeNorm || parent.toLowerCase() === homeLow) continue;
-    const baseLow = path5.posix.basename(parent).toLowerCase();
+    const baseLow = path7.posix.basename(parent).toLowerCase();
     if (TRIVIAL_PARENT_NAMES.has(baseLow) || baseLow.includes(".")) continue;
     parentCounts.set(parent, (parentCounts.get(parent) || 0) + 1);
   }
@@ -2923,21 +3546,21 @@ function computeCommonWorkspaceParentLabel(workspaces) {
     }
   }
   if (bestCount >= 2 && bestCount * 2 >= unique.length) {
-    return path5.posix.basename(bestParent);
+    return path7.posix.basename(bestParent);
   }
   return "";
 }
 function getModuleDir() {
-  return path5.dirname(fileURLToPath(import.meta.url));
+  return path7.dirname(fileURLToPath(import.meta.url));
 }
 function loadDashboardHtml() {
   const overridePath = (process.env.AGY_RECALL_DASHBOARD_HTML || process.env.AGY_MEMORY_DASHBOARD_HTML || "").trim();
-  if (overridePath && fs5.existsSync(overridePath)) {
-    return fs5.readFileSync(overridePath, "utf8");
+  if (overridePath && fs7.existsSync(overridePath)) {
+    return fs7.readFileSync(overridePath, "utf8");
   }
-  const bundledPath = path5.resolve(getModuleDir(), "dashboard.html");
-  if (fs5.existsSync(bundledPath)) {
-    return fs5.readFileSync(bundledPath, "utf8");
+  const bundledPath = path7.resolve(getModuleDir(), "dashboard.html");
+  if (fs7.existsSync(bundledPath)) {
+    return fs7.readFileSync(bundledPath, "utf8");
   }
   throw new Error(`Dashboard HTML not found at ${bundledPath}. Run \`npm run build\` first.`);
 }
@@ -2955,18 +3578,18 @@ function isModelVisible(tool) {
 function computeBaselineTokens(pluginRoot, toolDefs) {
   let rulesBytes = 0;
   try {
-    const rulesPath = path5.join(pluginRoot, "rules", "AGENTS.md");
-    if (fs5.existsSync(rulesPath)) {
-      rulesBytes = fs5.statSync(rulesPath).size;
+    const rulesPath = path7.join(pluginRoot, "rules", "AGENTS.md");
+    if (fs7.existsSync(rulesPath)) {
+      rulesBytes = fs7.statSync(rulesPath).size;
     }
   } catch {
     rulesBytes = 0;
   }
   let toolEagerConfig = {};
   try {
-    const mcpCfgPath = path5.join(pluginRoot, "mcp_config.json");
-    if (fs5.existsSync(mcpCfgPath)) {
-      const cfg = JSON.parse(fs5.readFileSync(mcpCfgPath, "utf8"));
+    const mcpCfgPath = path7.join(pluginRoot, "mcp_config.json");
+    if (fs7.existsSync(mcpCfgPath)) {
+      const cfg = JSON.parse(fs7.readFileSync(mcpCfgPath, "utf8"));
       if (cfg?.mcpServers?.memory?.tools && typeof cfg.mcpServers.memory.tools === "object") {
         toolEagerConfig = cfg.mcpServers.memory.tools;
       }
@@ -3028,10 +3651,10 @@ function buildScopeLabel(scope, workspaces, customLabels) {
   }
   if (scope.kind === "project") return scope.projectId.slice(0, 8);
   if (scope.kind === "cli_repo") {
-    return path5.posix.basename(path5.posix.dirname(scope.commonGitDir)) || "repo";
+    return path7.posix.basename(path7.posix.dirname(scope.commonGitDir)) || "repo";
   }
   if (scope.kind === "cli_workspace") {
-    return path5.posix.basename(scope.root) || "workspace";
+    return path7.posix.basename(scope.root) || "workspace";
   }
   return "Unknown";
 }
@@ -3039,7 +3662,7 @@ function collectDashboardState(opts = {}, toolDefs = []) {
   const boardsHome = resolveBoardsHome(opts.boardsHome || "");
   const customLabels = loadScopeLabels(boardsHome);
   const { entries: catalog, clientCounts, coverageLabel } = loadMultiClientCatalog(opts.dataDir || "");
-  const pluginRoot = path5.resolve(getModuleDir(), "..");
+  const pluginRoot = path7.resolve(getModuleDir(), "..");
   let currentScopeObj = null;
   let currentScope = "";
   if (opts.conversationId && opts.conversationId.trim()) {
@@ -3063,7 +3686,7 @@ function collectDashboardState(opts = {}, toolDefs = []) {
   const registerScope = (scope, label) => {
     if (scope.kind === "unresolved") return;
     const keyStr = formatScopeKey(scope);
-    const dirName = path5.basename(scopeKeyToBoardDir(scope, boardsHome));
+    const dirName = path7.basename(scopeKeyToBoardDir(scope, boardsHome));
     dirToScope.set(dirName, { scope, scopeKey: keyStr, label });
   };
   registerScope({ kind: "global" }, "Global");
@@ -3142,23 +3765,27 @@ function collectDashboardState(opts = {}, toolDefs = []) {
   }
   const boards = [];
   const seenDirs = /* @__PURE__ */ new Set();
-  const boardsRoot = path5.join(boardsHome, "boards");
+  const boardsRoot = path7.join(boardsHome, "boards");
   const addBoardForScope = (scope, label) => {
     if (scope.kind === "unresolved") return;
     const boardDir = scopeKeyToBoardDir(scope, boardsHome);
-    const dirName = path5.basename(boardDir);
+    const dirName = path7.basename(boardDir);
     if (seenDirs.has(dirName)) return;
     seenDirs.add(dirName);
+    const now = Date.now();
     const scopeKey = formatScopeKey(scope);
     const rawEntries = loadBoardEntries(scope, boardsHome);
     const mappedEntries = rawEntries.map((e) => {
       const bytes = Buffer.byteLength(e.body, "utf8");
+      const isExpired = isBoardEntryExpired(e, now);
       return {
         key: e.key,
         title: e.title,
         body: e.body,
         revision: e.revision,
         updatedAt: e.updatedAt,
+        ...e.expiresAt !== void 0 ? { expiresAt: e.expiresAt } : {},
+        isExpired,
         bytes,
         estTokens: estimateTokens(bytes),
         ...e.source ? { source: e.source } : {},
@@ -3167,32 +3794,35 @@ function collectDashboardState(opts = {}, toolDefs = []) {
         scopeLabel: label
       };
     });
-    const totalBytes = mappedEntries.reduce((acc, e) => acc + e.bytes, 0);
+    const activeEntries = mappedEntries.filter((e) => !e.isExpired);
+    const expiredCount = mappedEntries.length - activeEntries.length;
+    const totalBytes = activeEntries.reduce((acc, e) => acc + e.bytes, 0);
     boards.push({
       scopeKey,
       label,
       dirName,
       editable: parseExplicitScopeKey(scopeKey) !== null,
       entryCount: mappedEntries.length,
+      expiredCount,
       totalBytes,
       estTokens: estimateTokens(totalBytes),
-      snapshotMode: computeSnapshotMode(mappedEntries.length, totalBytes),
+      snapshotMode: computeSnapshotMode(activeEntries.length, totalBytes),
       entries: mappedEntries
     });
   };
   addBoardForScope({ kind: "global" }, "Global");
   if (currentScopeObj && currentScopeObj.kind !== "global") {
-    const known = dirToScope.get(path5.basename(scopeKeyToBoardDir(currentScopeObj, boardsHome)));
+    const known = dirToScope.get(path7.basename(scopeKeyToBoardDir(currentScopeObj, boardsHome)));
     addBoardForScope(currentScopeObj, known?.label || buildScopeLabel(currentScopeObj, [], customLabels));
   }
   try {
-    if (fs5.existsSync(boardsRoot)) {
-      const dirNames = fs5.readdirSync(boardsRoot).sort();
+    if (fs7.existsSync(boardsRoot)) {
+      const dirNames = fs7.readdirSync(boardsRoot).sort();
       for (const dirName of dirNames) {
         if (seenDirs.has(dirName) || dirName.startsWith(".")) continue;
-        const fullDir = path5.join(boardsRoot, dirName);
+        const fullDir = path7.join(boardsRoot, dirName);
         try {
-          if (!fs5.statSync(fullDir).isDirectory()) continue;
+          if (!fs7.statSync(fullDir).isDirectory()) continue;
         } catch {
           continue;
         }
@@ -3213,6 +3843,7 @@ function collectDashboardState(opts = {}, toolDefs = []) {
     return a.label.localeCompare(b.label);
   });
   const totalEntries = boards.reduce((acc, b) => acc + b.entryCount, 0);
+  const totalExpiredEntries = boards.reduce((acc, b) => acc + b.expiredCount, 0);
   const events = readTelemetryEvents(boardsHome, 500);
   const summary = summarizeTelemetry(events);
   return {
@@ -3221,6 +3852,7 @@ function collectDashboardState(opts = {}, toolDefs = []) {
     currentScope,
     inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
     totalEntries,
+    totalExpiredEntries,
     boards,
     archive: {
       totalSessions: catalog.length,
@@ -3231,7 +3863,8 @@ function collectDashboardState(opts = {}, toolDefs = []) {
     backends: {
       nodeVersion: process.version,
       sqliteBackend: getNodeSqliteCtor() ? "node:sqlite" : "sqlite3 / fallback",
-      rgAvailable: probeRgAvailable()
+      rgAvailable: probeRgAvailable(),
+      ftsIndex: getFtsIndexStats(boardsHome)
     },
     baselineTokens: computeBaselineTokens(pluginRoot, toolDefs),
     telemetry: {
@@ -3246,143 +3879,11 @@ import { performance } from "node:perf_hooks";
 
 // src/search.ts
 import { execFileSync as execFileSync4 } from "node:child_process";
-import fs8 from "node:fs";
-
-// src/stream.ts
-import fs6 from "node:fs";
-import path6 from "node:path";
-var CHUNK_BYTES = 64 * 1024;
-function createScanBudget(maxScanBytes = 32 * 1024 * 1024, maxScanMs = 2500) {
-  return {
-    maxScanBytes,
-    maxScanMs,
-    startedAtMs: Date.now(),
-    bytesRead: 0,
-    sessionsScanned: 0,
-    incomplete: false,
-    reason: ""
-  };
-}
-function checkScanBudget(budget) {
-  if (!budget) return true;
-  if (budget.incomplete) return false;
-  if (budget.bytesRead >= budget.maxScanBytes) {
-    budget.incomplete = true;
-    budget.reason = `byte budget (${Math.round(budget.maxScanBytes / (1024 * 1024))} MB) reached`;
-    return false;
-  }
-  if (Date.now() - budget.startedAtMs >= budget.maxScanMs) {
-    budget.incomplete = true;
-    budget.reason = `time budget (${budget.maxScanMs} ms) reached`;
-    return false;
-  }
-  return true;
-}
-function streamJsonlFromOffset(filePath, startOffset, onLine, budget) {
-  let fd = null;
-  try {
-    fd = fs6.openSync(filePath, "r");
-    const st = fs6.fstatSync(fd);
-    const size = st.size;
-    const mtimeMs = st.mtimeMs;
-    let pos = Math.max(0, startOffset);
-    if (pos >= size) {
-      return { newOffset: size, eof: true, size, mtimeMs, ioError: false };
-    }
-    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
-    let carryParts = [];
-    let carryLen = 0;
-    let consumedBytes = pos;
-    while (pos < size) {
-      if (budget && !checkScanBudget(budget)) {
-        return { newOffset: consumedBytes, eof: false, size, mtimeMs, ioError: false };
-      }
-      const remainingBudget = budget ? Math.max(1, budget.maxScanBytes - budget.bytesRead) : CHUNK_BYTES;
-      const toRead = Math.min(CHUNK_BYTES, size - pos, remainingBudget);
-      const n = fs6.readSync(fd, buf, 0, toRead, pos);
-      if (n <= 0) break;
-      pos += n;
-      if (budget) budget.bytesRead += n;
-      const slice = buf.subarray(0, n);
-      let segStart = 0;
-      for (let i = 0; i < n; i += 1) {
-        if (slice[i] === 10) {
-          let lineBuf;
-          const tailSlice = slice.subarray(segStart, i);
-          if (carryLen > 0) {
-            carryParts.push(tailSlice);
-            lineBuf = Buffer.concat(carryParts, carryLen + tailSlice.length);
-            carryParts = [];
-            carryLen = 0;
-          } else {
-            lineBuf = tailSlice;
-          }
-          consumedBytes += lineBuf.length + 1;
-          segStart = i + 1;
-          const line = lineBuf.toString("utf8").trim();
-          if (line) onLine(line);
-        }
-      }
-      if (segStart < n) {
-        const rem = Buffer.from(slice.subarray(segStart));
-        carryParts.push(rem);
-        carryLen += rem.length;
-      }
-    }
-    if (carryLen > 0 && pos >= size) {
-      const trailing = Buffer.concat(carryParts, carryLen);
-      const trimmed = trailing.toString("utf8").trim();
-      if (trimmed) {
-        let validJson = false;
-        try {
-          JSON.parse(trimmed);
-          validJson = true;
-        } catch {
-          validJson = false;
-        }
-        if (validJson) {
-          consumedBytes += carryLen;
-          onLine(trimmed);
-        }
-      } else {
-        consumedBytes += carryLen;
-      }
-    }
-    return { newOffset: consumedBytes, eof: pos >= size, size, mtimeMs, ioError: false };
-  } catch (err) {
-    if (budget) {
-      budget.incomplete = true;
-      budget.reason = `I/O read error (${err instanceof Error ? err.message : "read failed"})`;
-    }
-    return { newOffset: startOffset, eof: false, size: 0, mtimeMs: 0, ioError: true };
-  } finally {
-    if (fd !== null) {
-      try {
-        fs6.closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-function resolveToolPath(rawPath, primaryWorkspace) {
-  const cleaned = String(rawPath || "").trim().replace(/^["']|["']$/g, "");
-  if (!cleaned) return { rawPath: "", resolvedPath: "", basename: "" };
-  const isWin = /^[a-zA-Z]:[\\/]/.test(cleaned) || /^[a-zA-Z]:[\\/]/.test(primaryWorkspace);
-  const pathImpl = isWin ? path6.win32 : path6.posix;
-  let resolved = cleaned;
-  if (!pathImpl.isAbsolute(cleaned) && primaryWorkspace) {
-    resolved = pathImpl.resolve(primaryWorkspace, cleaned);
-  } else {
-    resolved = pathImpl.normalize(cleaned);
-  }
-  const normalized = resolved.replace(/\\/g, "/");
-  const basename = path6.posix.basename(normalized);
-  return { rawPath: cleaned, resolvedPath: normalized, basename };
-}
+import fs9 from "node:fs";
 
 // src/trace.ts
-import fs7 from "node:fs";
-import path7 from "node:path";
+import fs8 from "node:fs";
+import path8 from "node:path";
 var MAX_TRACE_CACHE = 48;
 var MAX_PERSISTENT_TRACE_ROWS = 500;
 var IS_WIN = process.platform === "win32";
@@ -3391,8 +3892,8 @@ function openPersistentTraceCache() {
   const DatabaseSync = getNodeSqliteCtor();
   if (!DatabaseSync) return null;
   try {
-    const dbPath = path7.join(resolveBoardsHome(), "trace-cache.db");
-    fs7.mkdirSync(path7.dirname(dbPath), { recursive: true, mode: 448 });
+    const dbPath = path8.join(resolveBoardsHome(), "trace-cache.db");
+    fs8.mkdirSync(path8.dirname(dbPath), { recursive: true, mode: 448 });
     const db = new DatabaseSync(dbPath, { timeout: 1e3 });
     if (typeof db.exec === "function") {
       db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
@@ -3514,7 +4015,7 @@ function extractFileToolPaths(toolName, args) {
   const pushPath = (raw, isWrite) => {
     if (typeof raw !== "string" || !raw.trim()) return;
     const val = raw.trim();
-    const joined = cwd && !path7.isAbsolute(val) && !/^[a-zA-Z]:[\\/]/.test(val) ? path7.posix.join(cwd.replace(/\\/g, "/"), val) : val;
+    const joined = cwd && !path8.isAbsolute(val) && !/^[a-zA-Z]:[\\/]/.test(val) ? path8.posix.join(cwd.replace(/\\/g, "/"), val) : val;
     out.push({ path: joined, isWrite });
   };
   if (SINGLE_WRITE_TOOLS.has(low)) {
@@ -3618,7 +4119,7 @@ function extractSessionTraceDoc(entry, budget) {
   const filePath = entry.paths.transcriptPath;
   let st;
   try {
-    st = fs7.statSync(filePath);
+    st = fs8.statSync(filePath);
   } catch (err) {
     if (budget) {
       budget.incomplete = true;
@@ -3970,7 +4471,7 @@ ${coverageBanner}`,
 // src/search.ts
 var RG_CANDIDATES2 = process.platform === "win32" ? ["rg", "rg.exe"] : ["rg", "/usr/bin/rg", "/usr/local/bin/rg", "/opt/homebrew/bin/rg"];
 var VALID_SCOPES = /* @__PURE__ */ new Set(["all", "user", "assistant", "artifacts", "swarm"]);
-var VALID_SEARCH_MODES = /* @__PURE__ */ new Set(["text", "file_history", "error_history"]);
+var VALID_SEARCH_MODES = /* @__PURE__ */ new Set(["text", "bm25", "file_history", "error_history"]);
 var IN_FLIGHT_WINDOW_MS = 180 * 1e3;
 var JSON_ESCAPED_CHAR_RE = /["\\<>&\n\r\t]/;
 var CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/g;
@@ -3992,7 +4493,7 @@ function parseSearchQuery(rawQuery, isRegex) {
   const terms = parseQueryTokens(text);
   return { terms, regex: null, error: null };
 }
-function buildCenteredSnippet(text, terms, regex, radius = 95) {
+function buildCenteredSnippet2(text, terms, regex, radius = 95) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
   let hitIdx = -1;
@@ -4051,8 +4552,8 @@ function collectEligibleRgFiles(entries, scope) {
       let fullCoversCompact = false;
       if (entry.paths.transcriptFullPath) {
         try {
-          const fullSize = fs8.statSync(entry.paths.transcriptFullPath).size;
-          const compactSize = fs8.statSync(entry.paths.transcriptPath).size;
+          const fullSize = fs9.statSync(entry.paths.transcriptFullPath).size;
+          const compactSize = fs9.statSync(entry.paths.transcriptPath).size;
           fullCoversCompact = fullSize > 0 && fullSize >= compactSize;
         } catch {
           fullCoversCompact = false;
@@ -4062,7 +4563,7 @@ function collectEligibleRgFiles(entries, scope) {
         registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
       } else {
         registerFile(entry.paths.transcriptPath, entry.canonicalId);
-        if (entry.paths.transcriptFullPath && fs8.existsSync(entry.paths.transcriptFullPath)) {
+        if (entry.paths.transcriptFullPath && fs9.existsSync(entry.paths.transcriptFullPath)) {
           registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
         }
       }
@@ -4073,7 +4574,7 @@ function collectEligibleRgFiles(entries, scope) {
         registerFile(art.path, entry.canonicalId);
       }
     }
-    if (wantSwarm && entry.hasSwarm && entry.paths.swarmBoardPath && fs8.existsSync(entry.paths.swarmBoardPath)) {
+    if (wantSwarm && entry.hasSwarm && entry.paths.swarmBoardPath && fs9.existsSync(entry.paths.swarmBoardPath)) {
       registerFile(entry.paths.swarmBoardPath, entry.canonicalId);
     }
   }
@@ -4221,7 +4722,7 @@ function scanSessionDoc(entry, {
         sourceKind: msg.role,
         date: msg.date,
         hitTerms: check.hitTerms,
-        excerpt: buildCenteredSnippet(msg.text, terms, regex)
+        excerpt: buildCenteredSnippet2(msg.text, terms, regex)
       });
     }
   }
@@ -4241,7 +4742,7 @@ ${art.content}`, terms, regex);
         artifactLines: art.lineCount,
         date: formatShortDate(art.updatedAt),
         hitTerms: check.hitTerms,
-        excerpt: buildCenteredSnippet(art.content, terms, regex)
+        excerpt: buildCenteredSnippet2(art.content, terms, regex)
       });
     }
   }
@@ -4259,7 +4760,7 @@ ${art.content}`, terms, regex);
         sourceKind: "swarm",
         date: msg.date,
         hitTerms: check.hitTerms,
-        excerpt: buildCenteredSnippet(msg.text, terms, regex)
+        excerpt: buildCenteredSnippet2(msg.text, terms, regex)
       });
     }
   }
@@ -4346,7 +4847,7 @@ function searchSessionsResult(opts = {}) {
   const safeMode = String(mode || "text").trim().toLowerCase();
   if (!VALID_SEARCH_MODES.has(safeMode)) {
     return {
-      text: `Error: Invalid mode "${mode}". Expected one of: text, file_history, error_history.`,
+      text: `Error: Invalid mode "${mode}". Expected one of: text, bm25, file_history, error_history.`,
       isError: true
     };
   }
@@ -4430,6 +4931,28 @@ function searchSessionsResult(opts = {}) {
       maxScanBytes,
       maxScanMs
     });
+  }
+  if (safeMode === "bm25" && String(query || "").trim()) {
+    const safeBm25Scope = String(scope || "all").trim().toLowerCase();
+    if (!VALID_SCOPES.has(safeBm25Scope)) {
+      return {
+        text: `Error: Invalid scope "${scope}". Expected one of: all, user, assistant, artifacts, swarm.`,
+        isError: true
+      };
+    }
+    const scopeDesc2 = activeScopeFilter ? `projectScope=${formatScopeKey(activeScopeFilter)}` : `clients=${coverageLabel}`;
+    const bm25Res = runBm25Search({
+      eligible,
+      query,
+      scope: safeBm25Scope,
+      coverageLabel,
+      scopeDesc: scopeDesc2,
+      maxSessions: safeMaxSessions,
+      maxChars: safeMaxChars,
+      maxScanBytes,
+      maxScanMs
+    });
+    if (bm25Res) return bm25Res;
   }
   if (!String(query || "").trim()) {
     return formatListedSessions(eligible, {
@@ -4531,7 +5054,7 @@ function searchSessionsResult(opts = {}) {
     const statusLine = incompleteNote ? `
 ${incompleteNote}` : `
 Complete scan (${eligible.length} eligible session(s), ${coverageLabel}).
-Note: text mode searches user/assistant replies, artifacts, and Swarm only; for failed commands/exit codes or tool file edits, try mode="error_history" or mode="file_history".`;
+Note: text mode searches user/assistant replies, artifacts, and Swarm only; for stemmed/ranked recall, try mode="bm25". For failed commands/exit codes or tool file edits, try mode="error_history" or mode="file_history".`;
     return {
       text: `No past conversations matched "${query}" (searched ${eligible.length} session(s) [${scopeDesc}] across ${scopeLabel}${filterSuffix}).${statusLine}`,
       isError: false
@@ -4594,6 +5117,7 @@ var TOOL_DEFINITIONS = [
         scope: { type: "string", default: "all", description: "'all' (project+global), 'project', 'global', or explicit scope key." },
         keys: { type: "array", items: { type: "string" }, description: "Optional entry keys to fetch." },
         query: { type: "string", description: "Optional AND filter." },
+        includeExpired: { type: "boolean", default: false, description: "Include expired handoff entries." },
         offset: { type: "integer", minimum: 0, description: "Entry paging offset." },
         maxChars: { type: "integer", minimum: 200, maximum: 8200, description: "Char cap (default 8200)." }
       }
@@ -4618,6 +5142,7 @@ var TOOL_DEFINITIONS = [
         conversationId: { type: "string", description: "Current session UUID from [agy-recall] header." },
         step: { type: "integer", minimum: 0, description: "Optional source step." },
         scope: { type: "string", default: "project", description: "'project' (default), 'global', or explicit scope key." },
+        ttlDays: { type: "number", minimum: 0, maximum: 3650, description: "Optional TTL in days for temporary handoffs (0 clears TTL)." },
         expectedRevision: { type: "string", description: "12-char revision hash for updates/deletes." },
         delete: { type: "boolean", default: false, description: "Set true with expectedRevision to remove entry." }
       },
@@ -4626,13 +5151,13 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "search_sessions",
-    description: "List or search local Antigravity sessions (App/CLI/IDE). Omit query to list. Modes: 'text' (replies/artifacts/Swarm), 'file_history' (writes vs reads), 'error_history' (failed commands/tests \u2014 use even with a filename). Pass conversationId to scope to current project or allScopes=true for all projects.",
+    description: "List or search local Antigravity sessions (App/CLI/IDE). Omit query to list. Modes: 'text' (exact AND), 'bm25' (Porter-stemmed FTS5 + BM25 ranking), 'file_history' (writes vs reads), 'error_history' (failed commands/tests). Pass conversationId to scope to current project or allScopes=true for all projects.",
     annotations: { title: "List or Search Past Sessions", ...READ_ONLY_LOCAL },
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "AND keywords, regex, file path, or error text. Omit in text mode to list." },
-        mode: { type: "string", enum: ["text", "file_history", "error_history"], default: "text", description: "'text', 'file_history', or 'error_history'." },
+        mode: { type: "string", enum: ["text", "bm25", "file_history", "error_history"], default: "text", description: "'text', 'bm25', 'file_history', or 'error_history'." },
         scope: { type: "string", enum: ["all", "user", "assistant", "artifacts", "swarm"], default: "all", description: "Text sub-scope." },
         regex: { type: "boolean", default: false, description: "Case-insensitive regex in text mode." },
         conversationId: { type: "string", description: "Current session UUID (restricts to project scope and excludes self)." },
@@ -4719,6 +5244,7 @@ var TOOL_DEFINITIONS = [
         key: { type: "string" },
         title: { type: "string" },
         body: { type: "string" },
+        ttlDays: { type: "number", minimum: 0, maximum: 3650 },
         expectedRevision: { type: "string" }
       },
       required: ["scopeKey", "key", "body"]
@@ -4754,7 +5280,7 @@ var TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         query: { type: "string" },
-        mode: { type: "string", enum: ["text", "file_history", "error_history"], default: "text" },
+        mode: { type: "string", enum: ["text", "bm25", "file_history", "error_history"], default: "text" },
         scopeKey: { type: "string" },
         allScopes: { type: "boolean", default: true },
         maxSessions: { type: "integer", minimum: 1, maximum: 25, default: 10 }
@@ -4811,6 +5337,22 @@ var TOOL_DEFINITIONS = [
         maxChars: { type: "integer", minimum: 200, maximum: 8200, default: 8200 }
       },
       required: ["sessionId"]
+    }
+  },
+  {
+    name: "dashboard_prune_expired",
+    description: "App-only: permanently remove expired blackboard handoff entries across all boards.",
+    annotations: {
+      title: "Dashboard Prune Expired",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {}
     }
   }
 ];
@@ -4914,10 +5456,15 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
         return recordToolTelemetry(name, t0, { text: resolved.error, isError: true }, "unresolved", boardsHome);
       }
       const keys = Array.isArray(args.keys) ? args.keys.map(asString).filter(Boolean) : typeof args.keys === "string" && args.keys.trim() ? args.keys.split(",").map((s) => s.trim()).filter(Boolean) : void 0;
+      const includeExpiredFlag = parseStrictBool(args.includeExpired, "includeExpired");
+      if (includeExpiredFlag.error) {
+        return recordToolTelemetry(name, t0, { text: includeExpiredFlag.error, isError: true }, "unresolved", boardsHome);
+      }
       const query = asString(args.query);
       const res = boardReadResult({
         scope: resolved.scope,
         includeGlobal: resolved.includeGlobal,
+        includeExpired: includeExpiredFlag.value,
         keys,
         query,
         offset: asOptionalNumber(args.offset),
@@ -4949,6 +5496,7 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
         key,
         title: asString(args.title),
         body: asString(args.body),
+        ttlDays: asOptionalNumber(args.ttlDays),
         delete: deleteFlag.value,
         expectedRevision: asString(args.expectedRevision),
         source,
@@ -5084,6 +5632,7 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
         key: asString(args.key),
         title: asString(args.title),
         body: asString(args.body),
+        ttlDays: asOptionalNumber(args.ttlDays),
         expectedRevision: asString(args.expectedRevision),
         boardsHome
       });
@@ -5203,6 +5752,16 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
           bytes,
           estTokens
         }
+      };
+    }
+    case "dashboard_prune_expired": {
+      const pruned = pruneExpiredBoardEntries(boardsHome);
+      const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+      const msg = pruned.prunedCount > 0 ? `Pruned ${pruned.prunedCount} expired entry/entries.` : "No expired entries to prune.";
+      return {
+        text: msg,
+        isError: false,
+        structuredContent: { ok: true, prunedCount: pruned.prunedCount, message: msg, state }
       };
     }
     default:

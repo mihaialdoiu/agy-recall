@@ -211,6 +211,7 @@ export interface BoardEntry {
   body: string;
   revision: string;
   updatedAt: number;
+  expiresAt?: number;
   scope: ScopeKey;
   source?: BoardSourceRef;
   filePath: string;

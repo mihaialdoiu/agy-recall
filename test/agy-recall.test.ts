@@ -692,12 +692,13 @@ test("bundled MCP stdio server handles JSONL, LSP (Content-Type before Content-L
       description: string;
       annotations?: Record<string, unknown>;
     }>;
-    assert.equal(listedTools.length, 12);
+    assert.equal(listedTools.length, 13);
     const destructiveTools = new Set([
       "board_post",
       "dashboard_save_entry",
       "dashboard_delete_entry",
       "dashboard_clear_telemetry",
+      "dashboard_prune_expired",
     ]);
     for (const tool of listedTools) {
       assert.ok(tool.annotations && typeof tool.annotations.title === "string", `missing annotations on ${tool.name}`);

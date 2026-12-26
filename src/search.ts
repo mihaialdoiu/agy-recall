@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { runBm25Search } from "./fts-index.js";
 import { formatScopeKey, parseExplicitScopeKey, scopeKeysEqual } from "./scope.js";
 import {
   clampMaxChars,
@@ -28,7 +29,7 @@ const RG_CANDIDATES =
     ? ["rg", "rg.exe"]
     : ["rg", "/usr/bin/rg", "/usr/local/bin/rg", "/opt/homebrew/bin/rg"];
 const VALID_SCOPES = new Set(["all", "user", "assistant", "artifacts", "swarm"]);
-const VALID_SEARCH_MODES = new Set(["text", "file_history", "error_history"]);
+const VALID_SEARCH_MODES = new Set(["text", "bm25", "file_history", "error_history"]);
 const IN_FLIGHT_WINDOW_MS = 180 * 1000;
 const JSON_ESCAPED_CHAR_RE = /["\\<>&\n\r\t]/;
 const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/g;
@@ -550,7 +551,7 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
   const safeMode = String(mode || "text").trim().toLowerCase();
   if (!VALID_SEARCH_MODES.has(safeMode)) {
     return {
-      text: `Error: Invalid mode "${mode}". Expected one of: text, file_history, error_history.`,
+      text: `Error: Invalid mode "${mode}". Expected one of: text, bm25, file_history, error_history.`,
       isError: true,
     };
   }
@@ -644,6 +645,31 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
       maxScanBytes,
       maxScanMs,
     });
+  }
+
+  if (safeMode === "bm25" && String(query || "").trim()) {
+    const safeBm25Scope = String(scope || "all").trim().toLowerCase();
+    if (!VALID_SCOPES.has(safeBm25Scope)) {
+      return {
+        text: `Error: Invalid scope "${scope}". Expected one of: all, user, assistant, artifacts, swarm.`,
+        isError: true,
+      };
+    }
+    const scopeDesc = activeScopeFilter
+      ? `projectScope=${formatScopeKey(activeScopeFilter)}`
+      : `clients=${coverageLabel}`;
+    const bm25Res = runBm25Search({
+      eligible,
+      query,
+      scope: safeBm25Scope,
+      coverageLabel,
+      scopeDesc,
+      maxSessions: safeMaxSessions,
+      maxChars: safeMaxChars,
+      maxScanBytes,
+      maxScanMs,
+    });
+    if (bm25Res) return bm25Res;
   }
 
   if (!String(query || "").trim()) {
@@ -758,7 +784,7 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
     const filterSuffix = filters.length > 0 ? `; ${filters.join(", ")}` : "";
     const statusLine = incompleteNote
       ? `\n${incompleteNote}`
-      : `\nComplete scan (${eligible.length} eligible session(s), ${coverageLabel}).\nNote: text mode searches user/assistant replies, artifacts, and Swarm only; for failed commands/exit codes or tool file edits, try mode="error_history" or mode="file_history".`;
+      : `\nComplete scan (${eligible.length} eligible session(s), ${coverageLabel}).\nNote: text mode searches user/assistant replies, artifacts, and Swarm only; for stemmed/ranked recall, try mode="bm25". For failed commands/exit codes or tool file edits, try mode="error_history" or mode="file_history".`;
     return {
       text: `No past conversations matched "${query}" (searched ${eligible.length} session(s) [${scopeDesc}] across ${scopeLabel}${filterSuffix}).${statusLine}`,
       isError: false,
