@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { buildSessionStartSnapshotWithMeta, type SessionStartPayload } from "./snapshot.js";
-import { estimateTokens, recordTelemetryEvent } from "./telemetry.js";
+import { BLACKBOARD_HIT_SAVED_TOKENS, estimateTokens, recordTelemetryEvent } from "./telemetry.js";
 
 async function readStdinJson(): Promise<SessionStartPayload> {
   return new Promise((resolve) => {
@@ -35,6 +35,7 @@ async function main(): Promise<void> {
     durationMs,
     bytes,
     estTokens: estimateTokens(bytes),
+    savedEstTokens: snap.entryCount > 0 ? BLACKBOARD_HIT_SAVED_TOKENS : 0,
     isError: false,
     boardMode: snap.boardMode,
     entryCount: snap.entryCount,

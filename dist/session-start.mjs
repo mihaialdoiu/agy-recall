@@ -1254,6 +1254,7 @@ import fs4 from "node:fs";
 import path4 from "node:path";
 var MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
 var KEEP_LINES_ON_ROTATE = 2e3;
+var BLACKBOARD_HIT_SAVED_TOKENS = 2e3;
 function estimateTokens(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return 0;
   return Math.ceil(bytes / 4);
@@ -1349,6 +1350,7 @@ async function main() {
     durationMs,
     bytes,
     estTokens: estimateTokens(bytes),
+    savedEstTokens: snap.entryCount > 0 ? BLACKBOARD_HIT_SAVED_TOKENS : 0,
     isError: false,
     boardMode: snap.boardMode,
     entryCount: snap.entryCount

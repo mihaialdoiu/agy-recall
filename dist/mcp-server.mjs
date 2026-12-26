@@ -2423,6 +2423,34 @@ ${renderedLines.join("\n")}${footer}`, safeMaxChars),
     isError: false
   };
 }
+function measureSessionRawBytes(entry, includeSwarm = false) {
+  let fullSize = 0;
+  let compactSize = 0;
+  try {
+    if (entry.paths.transcriptFullPath && fs3.existsSync(entry.paths.transcriptFullPath)) {
+      fullSize = fs3.statSync(entry.paths.transcriptFullPath).size;
+    }
+  } catch {
+    fullSize = 0;
+  }
+  try {
+    if (entry.paths.transcriptPath && fs3.existsSync(entry.paths.transcriptPath)) {
+      compactSize = fs3.statSync(entry.paths.transcriptPath).size;
+    }
+  } catch {
+    compactSize = 0;
+  }
+  let total = Math.max(fullSize, compactSize);
+  if (includeSwarm) {
+    try {
+      if (entry.paths.swarmBoardPath && fs3.existsSync(entry.paths.swarmBoardPath)) {
+        total += fs3.statSync(entry.paths.swarmBoardPath).size;
+      }
+    } catch {
+    }
+  }
+  return total;
+}
 function readSessionResult(opts = {}) {
   const {
     dataDir = "",
@@ -2457,11 +2485,16 @@ function readSessionResult(opts = {}) {
   }
   const artifacts = listSessionArtifactFiles(entry.paths.brainDir, { includeMeta: safeMode === "artifacts" });
   const wsStr = entry.workspaces.join(", ") || "(unknown)";
+  const attachRaw = (res) => {
+    if (res.isError) return res;
+    const rawBytes = measureSessionRawBytes(entry, safeMode === "swarm");
+    return rawBytes > 0 ? { ...res, rawBytes } : res;
+  };
   if (safeMode === "artifacts") {
-    return formatArtifactsMode(entry, artifacts, { artifactName, startLine, endLine, safeMaxChars });
+    return attachRaw(formatArtifactsMode(entry, artifacts, { artifactName, startLine, endLine, safeMaxChars }));
   }
   if (safeMode === "swarm") {
-    return formatSwarmMode(entry, { tailMessages, startSeq, endSeq, query, safeMaxChars });
+    return attachRaw(formatSwarmMode(entry, { tailMessages, startSeq, endSeq, query, safeMaxChars }));
   }
   const turns = parseTranscriptTurns(entry.paths.transcriptPath, {
     hydrateFull: safeMode === "turns",
@@ -2582,7 +2615,7 @@ Turn ${t.turnIndex} (#${t.startStep}-${t.endStep}${timeTag})${toolTag}:`];
 Tip: use search_sessions(sessionId="${entry.shortId}", query="...") to jump to specific topics, or read_session(sessionId="${entry.shortId}", mode="turns", startStep=..., endStep=...).`
       );
     }
-    return { text: truncateUtf8(out.join("\n"), safeMaxChars), isError: false };
+    return attachRaw({ text: truncateUtf8(out.join("\n"), safeMaxChars), isError: false });
   }
   let selected = turns;
   const hasStartStep = typeof startStep === "number" && Number.isFinite(startStep);
@@ -2641,7 +2674,7 @@ ${t.finalAssistantText}`);
   const combined = `${headerBlock}
 ${slicedBody}`;
   if (combined.length <= safeMaxChars && Buffer.byteLength(combined, "utf8") <= 8650) {
-    return { text: combined, isError: false };
+    return attachRaw({ text: combined, isError: false });
   }
   const footerPlaceholder = `
 \u2026 [truncated; pass charOffset=${safeOffset + safeMaxChars} (of ${fullBody.length}) to read more]`;
@@ -2665,8 +2698,8 @@ ${slicedBody}`;
   const nextOffset = safeOffset + chunk.length;
   const footer = `
 \u2026 [truncated; pass charOffset=${nextOffset} (of ${fullBody.length}) to read more]`;
-  return { text: truncateUtf8(`${headerBlock}
-${chunk.trimEnd()}${footer}`, safeMaxChars), isError: false };
+  return attachRaw({ text: truncateUtf8(`${headerBlock}
+${chunk.trimEnd()}${footer}`, safeMaxChars), isError: false });
 }
 
 // src/stream.ts
@@ -3215,6 +3248,7 @@ import fs6 from "node:fs";
 import path6 from "node:path";
 var MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
 var KEEP_LINES_ON_ROTATE = 2e3;
+var BLACKBOARD_HIT_SAVED_TOKENS = 2e3;
 function estimateTokens(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return 0;
   return Math.ceil(bytes / 4);
@@ -3303,6 +3337,8 @@ function readTelemetryEvents(boardsHome = "", limit = 500) {
         durationMs: Number.isFinite(Number(parsed.durationMs)) ? Number(parsed.durationMs) : 0,
         bytes: Number.isFinite(Number(parsed.bytes)) ? Number(parsed.bytes) : 0,
         estTokens: Number.isFinite(Number(parsed.estTokens)) ? Number(parsed.estTokens) : 0,
+        ...typeof parsed.rawBytes === "number" && Number.isFinite(parsed.rawBytes) && parsed.rawBytes >= 0 ? { rawBytes: parsed.rawBytes } : {},
+        ...typeof parsed.savedEstTokens === "number" && Number.isFinite(parsed.savedEstTokens) && parsed.savedEstTokens >= 0 ? { savedEstTokens: parsed.savedEstTokens } : {},
         isError: Boolean(parsed.isError),
         ...parsed.incomplete !== void 0 ? { incomplete: Boolean(parsed.incomplete) } : {},
         ...typeof parsed.boardMode === "string" ? { boardMode: parsed.boardMode } : {},
@@ -3356,13 +3392,20 @@ function summarizeTelemetry(events, now = Date.now()) {
     const d = new Date(now - i * 24 * 3600 * 1e3);
     const key = d.toISOString().slice(0, 10);
     dayKeys.push(key);
-    dayBuckets.set(key, { calls: 0, estTokens: 0 });
+    dayBuckets.set(key, { calls: 0, estTokens: 0, savedEstTokens: 0 });
   }
   const todayKey = dayKeys[dayKeys.length - 1] ?? "";
   const cutoff24h = now - 24 * 3600 * 1e3;
   let hookEstTokens = 0;
   let toolEstTokens = 0;
   let todayEstTokens = 0;
+  let totalSavedEstTokens = 0;
+  let todaySavedEstTokens = 0;
+  let totalRawBytes = 0;
+  let archiveDistillationTokens = 0;
+  let archiveRawBytes = 0;
+  let blackboardHitCount = 0;
+  let blackboardHitTokens = 0;
   let errorCount = 0;
   let incompleteCount = 0;
   for (const ev of events) {
@@ -3375,6 +3418,29 @@ function summarizeTelemetry(events, now = Date.now()) {
       toolDurations.push(ev.durationMs);
       toolEstTokens += ev.estTokens;
     }
+    if (typeof ev.rawBytes === "number" && ev.rawBytes > 0) {
+      totalRawBytes += ev.rawBytes;
+      archiveRawBytes += ev.rawBytes;
+    }
+    let saved = 0;
+    if (typeof ev.savedEstTokens === "number" && ev.savedEstTokens >= 0) {
+      saved = ev.savedEstTokens;
+      if (ev.name === "search_sessions" || ev.name === "read_session") {
+        archiveDistillationTokens += saved;
+      } else if ((ev.name === "SessionStart" || ev.name === "board_read") && saved > 0) {
+        blackboardHitCount += 1;
+        blackboardHitTokens += saved;
+      }
+    } else if (ev.name === "SessionStart" && !ev.isError && (ev.entryCount ?? 0) > 0) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    } else if (ev.name === "board_read" && !ev.isError && ev.bytes > 120) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    }
+    totalSavedEstTokens += saved;
     const bucket = toolBuckets.get(ev.name) || { durations: [], totalEstTokens: 0, errors: 0 };
     bucket.durations.push(ev.durationMs);
     bucket.totalEstTokens += ev.estTokens;
@@ -3383,14 +3449,16 @@ function summarizeTelemetry(events, now = Date.now()) {
     const parsedTs = Date.parse(ev.ts);
     if (!Number.isNaN(parsedTs) && parsedTs >= cutoff24h) {
       todayEstTokens += ev.estTokens;
+      todaySavedEstTokens += saved;
     }
     const dateKey = ev.ts.slice(0, 10);
     const dayBucket = dayBuckets.get(dateKey);
     if (dayBucket) {
       dayBucket.calls += 1;
       dayBucket.estTokens += ev.estTokens;
+      dayBucket.savedEstTokens += saved;
     } else if (dateKey === todayKey) {
-      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens });
+      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens, savedEstTokens: saved });
     }
   }
   const byTool = [...toolBuckets.entries()].map(([name, info]) => {
@@ -3405,8 +3473,8 @@ function summarizeTelemetry(events, now = Date.now()) {
     };
   }).sort((a, b) => b.totalEstTokens - a.totalEstTokens || b.count - a.count);
   const byDay = dayKeys.map((date) => {
-    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0 };
-    return { date, calls: b.calls, estTokens: b.estTokens };
+    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0, savedEstTokens: 0 };
+    return { date, calls: b.calls, estTokens: b.estTokens, savedEstTokens: b.savedEstTokens };
   });
   return {
     totalEvents: events.length,
@@ -3418,6 +3486,15 @@ function summarizeTelemetry(events, now = Date.now()) {
     hookEstTokens,
     toolEstTokens,
     todayEstTokens,
+    totalSavedEstTokens,
+    todaySavedEstTokens,
+    totalRawBytes,
+    savingsBreakdown: {
+      archiveDistillationTokens,
+      archiveRawBytes,
+      blackboardHitCount,
+      blackboardHitTokens
+    },
     hookLatency: computeLatencyStats(hookDurations),
     toolLatency: computeLatencyStats(toolDurations),
     byTool,
@@ -4823,6 +4900,24 @@ function formatListedSessions(eligible, opts) {
   }
   return { text: truncateUtf8(lines.join("\n"), opts.maxChars), isError: false };
 }
+function attachMatchedRawBytes(result, eligible) {
+  if (result.isError || !result.text) return result;
+  const byId = /* @__PURE__ */ new Map();
+  for (const s of eligible) byId.set(s.sessionId, s);
+  const matchedIds = /* @__PURE__ */ new Set();
+  const re = /^ID:\s+(\S+)\s*$/gm;
+  let m;
+  while ((m = re.exec(result.text)) !== null) {
+    if (m[1]) matchedIds.add(m[1]);
+  }
+  if (matchedIds.size === 0) return result;
+  let totalRaw = 0;
+  for (const id of matchedIds) {
+    const entry = byId.get(id);
+    if (entry) totalRaw += measureSessionRawBytes(entry, false);
+  }
+  return totalRaw > 0 ? { ...result, rawBytes: totalRaw } : result;
+}
 function searchSessionsResult(opts = {}) {
   const {
     dataDir = "",
@@ -4911,26 +5006,32 @@ function searchSessionsResult(opts = {}) {
     });
   }
   if (safeMode === "file_history") {
-    return runFileHistorySearch({
-      eligible,
-      query,
-      coverageLabel,
-      maxSessions: safeMaxSessions,
-      maxChars: safeMaxChars,
-      maxScanBytes,
-      maxScanMs
-    });
+    return attachMatchedRawBytes(
+      runFileHistorySearch({
+        eligible,
+        query,
+        coverageLabel,
+        maxSessions: safeMaxSessions,
+        maxChars: safeMaxChars,
+        maxScanBytes,
+        maxScanMs
+      }),
+      eligible
+    );
   }
   if (safeMode === "error_history") {
-    return runErrorHistorySearch({
-      eligible,
-      query,
-      coverageLabel,
-      maxSessions: safeMaxSessions,
-      maxChars: safeMaxChars,
-      maxScanBytes,
-      maxScanMs
-    });
+    return attachMatchedRawBytes(
+      runErrorHistorySearch({
+        eligible,
+        query,
+        coverageLabel,
+        maxSessions: safeMaxSessions,
+        maxChars: safeMaxChars,
+        maxScanBytes,
+        maxScanMs
+      }),
+      eligible
+    );
   }
   if (safeMode === "bm25" && String(query || "").trim()) {
     const safeBm25Scope = String(scope || "all").trim().toLowerCase();
@@ -4952,7 +5053,7 @@ function searchSessionsResult(opts = {}) {
       maxScanBytes,
       maxScanMs
     });
-    if (bm25Res) return bm25Res;
+    if (bm25Res) return attachMatchedRawBytes(bm25Res, eligible);
   }
   if (!String(query || "").trim()) {
     return formatListedSessions(eligible, {
@@ -5083,7 +5184,15 @@ Note: text mode searches user/assistant replies, artifacts, and Swarm only; for 
       }
     }
   }
-  return { text: truncateUtf8(lines.join("\n"), safeMaxChars), isError: false };
+  let totalRawBytes = 0;
+  for (const r of top) {
+    totalRawBytes += measureSessionRawBytes(r.entry, false);
+  }
+  return {
+    text: truncateUtf8(lines.join("\n"), safeMaxChars),
+    isError: false,
+    ...totalRawBytes > 0 ? { rawBytes: totalRawBytes } : {}
+  };
 }
 
 // src/tools.ts
@@ -5421,6 +5530,14 @@ function resolveBoardToolScope(opts) {
 function recordToolTelemetry(name, t0, result, scope, boardsHome, queryPreview) {
   const durationMs = Math.round((performance.now() - t0) * 10) / 10;
   const bytes = Buffer.byteLength(result.text, "utf8");
+  const estTokens = estimateTokens(bytes);
+  const rawBytes = result.rawBytes && result.rawBytes > 0 ? result.rawBytes : void 0;
+  let savedEstTokens = 0;
+  if (!result.isError && rawBytes !== void 0) {
+    savedEstTokens = Math.max(0, estimateTokens(rawBytes) - estTokens);
+  } else if (!result.isError && name === "board_read" && bytes > 120 && !result.text.includes("No active entries")) {
+    savedEstTokens = BLACKBOARD_HIT_SAVED_TOKENS;
+  }
   const incomplete = result.text.includes("INCOMPLETE SCAN");
   recordTelemetryEvent(
     {
@@ -5430,7 +5547,9 @@ function recordToolTelemetry(name, t0, result, scope, boardsHome, queryPreview) 
       scope,
       durationMs,
       bytes,
-      estTokens: estimateTokens(bytes),
+      estTokens,
+      ...rawBytes !== void 0 ? { rawBytes } : {},
+      savedEstTokens,
       isError: result.isError,
       ...incomplete ? { incomplete: true } : {},
       ...queryPreview ? { queryPreview: queryPreview.slice(0, 80) } : {}

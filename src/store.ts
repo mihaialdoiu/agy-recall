@@ -1622,6 +1622,36 @@ export interface ReadSessionOptions {
   maxChars?: number;
 }
 
+export function measureSessionRawBytes(entry: SessionEntry, includeSwarm = false): number {
+  let fullSize = 0;
+  let compactSize = 0;
+  try {
+    if (entry.paths.transcriptFullPath && fs.existsSync(entry.paths.transcriptFullPath)) {
+      fullSize = fs.statSync(entry.paths.transcriptFullPath).size;
+    }
+  } catch {
+    fullSize = 0;
+  }
+  try {
+    if (entry.paths.transcriptPath && fs.existsSync(entry.paths.transcriptPath)) {
+      compactSize = fs.statSync(entry.paths.transcriptPath).size;
+    }
+  } catch {
+    compactSize = 0;
+  }
+  let total = Math.max(fullSize, compactSize);
+  if (includeSwarm) {
+    try {
+      if (entry.paths.swarmBoardPath && fs.existsSync(entry.paths.swarmBoardPath)) {
+        total += fs.statSync(entry.paths.swarmBoardPath).size;
+      }
+    } catch {
+      // Ignore unreadable swarm board
+    }
+  }
+  return total;
+}
+
 export function readSessionResult(opts: ReadSessionOptions = {}): ToolResult {
   const {
     dataDir = "",
@@ -1659,13 +1689,18 @@ export function readSessionResult(opts: ReadSessionOptions = {}): ToolResult {
 
   const artifacts = listSessionArtifactFiles(entry.paths.brainDir, { includeMeta: safeMode === "artifacts" });
   const wsStr = entry.workspaces.join(", ") || "(unknown)";
+  const attachRaw = (res: ToolResult): ToolResult => {
+    if (res.isError) return res;
+    const rawBytes = measureSessionRawBytes(entry, safeMode === "swarm");
+    return rawBytes > 0 ? { ...res, rawBytes } : res;
+  };
 
   if (safeMode === "artifacts") {
-    return formatArtifactsMode(entry, artifacts, { artifactName, startLine, endLine, safeMaxChars });
+    return attachRaw(formatArtifactsMode(entry, artifacts, { artifactName, startLine, endLine, safeMaxChars }));
   }
 
   if (safeMode === "swarm") {
-    return formatSwarmMode(entry, { tailMessages, startSeq, endSeq, query, safeMaxChars });
+    return attachRaw(formatSwarmMode(entry, { tailMessages, startSeq, endSeq, query, safeMaxChars }));
   }
 
   const turns = parseTranscriptTurns(entry.paths.transcriptPath, {
@@ -1797,7 +1832,7 @@ export function readSessionResult(opts: ReadSessionOptions = {}): ToolResult {
         `\nTip: use search_sessions(sessionId="${entry.shortId}", query="...") to jump to specific topics, or read_session(sessionId="${entry.shortId}", mode="turns", startStep=..., endStep=...).`,
       );
     }
-    return { text: truncateUtf8(out.join("\n"), safeMaxChars), isError: false };
+    return attachRaw({ text: truncateUtf8(out.join("\n"), safeMaxChars), isError: false });
   }
 
   let selected = turns;
@@ -1856,7 +1891,7 @@ export function readSessionResult(opts: ReadSessionOptions = {}): ToolResult {
 
   const combined = `${headerBlock}\n${slicedBody}`;
   if (combined.length <= safeMaxChars && Buffer.byteLength(combined, "utf8") <= 8650) {
-    return { text: combined, isError: false };
+    return attachRaw({ text: combined, isError: false });
   }
 
   const footerPlaceholder = `\n… [truncated; pass charOffset=${safeOffset + safeMaxChars} (of ${fullBody.length}) to read more]`;
@@ -1879,7 +1914,7 @@ export function readSessionResult(opts: ReadSessionOptions = {}): ToolResult {
   }
   const nextOffset = safeOffset + chunk.length;
   const footer = `\n… [truncated; pass charOffset=${nextOffset} (of ${fullBody.length}) to read more]`;
-  return { text: truncateUtf8(`${headerBlock}\n${chunk.trimEnd()}${footer}`, safeMaxChars), isError: false };
+  return attachRaw({ text: truncateUtf8(`${headerBlock}\n${chunk.trimEnd()}${footer}`, safeMaxChars), isError: false });
 }
 
 export function readSessionFormatted(opts: ReadSessionOptions = {}): string {
