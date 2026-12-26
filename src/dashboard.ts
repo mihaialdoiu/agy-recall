@@ -204,6 +204,15 @@ export function computeCommonWorkspaceParentLabel(workspaces: string[]): string 
   return "";
 }
 
+export interface DashboardSessionPreview {
+  sessionId: string;
+  shortId: string;
+  title: string;
+  updatedMs: number;
+  client: string;
+  stepCount: number;
+}
+
 export interface DashboardProjectArchive {
   label: string;
   scopeKey: string;
@@ -211,6 +220,7 @@ export interface DashboardProjectArchive {
   latestUpdatedMs: number;
   workspaces: string[];
   hasCustomLabel: boolean;
+  recentSessions: DashboardSessionPreview[];
 }
 
 export interface DashboardBaselineTokens {
@@ -401,11 +411,26 @@ export function collectDashboardState(
     }
   }
 
-  // Group archive sessions by scope, accumulating all unique workspaces first
+  // Group archive sessions by scope, accumulating all unique workspaces & recent sessions
   const projectBuckets = new Map<
     string,
-    { scope: ScopeKey; workspaces: Set<string>; sessionCount: number; latestUpdatedMs: number }
+    {
+      scope: ScopeKey;
+      workspaces: Set<string>;
+      sessionCount: number;
+      latestUpdatedMs: number;
+      sessions: DashboardSessionPreview[];
+    }
   >();
+  const unresolvedBucket: {
+    sessionCount: number;
+    latestUpdatedMs: number;
+    sessions: DashboardSessionPreview[];
+  } = {
+    sessionCount: 0,
+    latestUpdatedMs: 0,
+    sessions: [],
+  };
   const dirToScope = new Map<string, { scope: ScopeKey; scopeKey: string; label: string }>();
 
   const registerScope = (scope: ScopeKey, label: string): void => {
@@ -418,7 +443,20 @@ export function collectDashboardState(
   registerScope({ kind: "global" }, "Global");
 
   for (const s of catalog) {
-    if (s.scopeKey.kind === "unresolved") continue;
+    const preview: DashboardSessionPreview = {
+      sessionId: s.sessionId,
+      shortId: s.shortId,
+      title: s.title || "(untitled)",
+      updatedMs: s.updatedMs,
+      client: s.client,
+      stepCount: s.stepCount,
+    };
+    if (s.scopeKey.kind === "unresolved") {
+      unresolvedBucket.sessionCount += 1;
+      if (s.updatedMs > unresolvedBucket.latestUpdatedMs) unresolvedBucket.latestUpdatedMs = s.updatedMs;
+      unresolvedBucket.sessions.push(preview);
+      continue;
+    }
     const sk = formatScopeKey(s.scopeKey);
     let existing = projectBuckets.get(sk);
     if (!existing) {
@@ -427,11 +465,13 @@ export function collectDashboardState(
         workspaces: new Set<string>(),
         sessionCount: 0,
         latestUpdatedMs: 0,
+        sessions: [],
       };
       projectBuckets.set(sk, existing);
     }
     existing.sessionCount += 1;
     if (s.updatedMs > existing.latestUpdatedMs) existing.latestUpdatedMs = s.updatedMs;
+    existing.sessions.push(preview);
     for (const w of s.workspaces) {
       if (w) existing.workspaces.add(w);
     }
@@ -447,6 +487,9 @@ export function collectDashboardState(
       const fn = formatWorkspaceLabel(w);
       if (fn && !folderNames.includes(fn)) folderNames.push(fn);
     }
+    const recentSessions = [...info.sessions]
+      .sort((a, b) => b.updatedMs - a.updatedMs)
+      .slice(0, 8);
     projects.push({
       label,
       scopeKey,
@@ -454,10 +497,25 @@ export function collectDashboardState(
       latestUpdatedMs: info.latestUpdatedMs,
       workspaces: folderNames,
       hasCustomLabel: Boolean(customLabels[scopeKey]),
+      recentSessions,
     });
   }
   projects.sort((a, b) => b.latestUpdatedMs - a.latestUpdatedMs);
   const topProjects = projects.slice(0, 20);
+
+  if (unresolvedBucket.sessionCount > 0) {
+    topProjects.push({
+      label: "Unscoped / Legacy IDE",
+      scopeKey: "unresolved",
+      sessionCount: unresolvedBucket.sessionCount,
+      latestUpdatedMs: unresolvedBucket.latestUpdatedMs,
+      workspaces: [],
+      hasCustomLabel: false,
+      recentSessions: [...unresolvedBucket.sessions]
+        .sort((a, b) => b.updatedMs - a.updatedMs)
+        .slice(0, 8),
+    });
+  }
 
   if (currentScopeObj) {
     const currentBucket = projectBuckets.get(currentScope);

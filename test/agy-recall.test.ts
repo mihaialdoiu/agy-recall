@@ -692,7 +692,7 @@ test("bundled MCP stdio server handles JSONL, LSP (Content-Type before Content-L
       description: string;
       annotations?: Record<string, unknown>;
     }>;
-    assert.equal(listedTools.length, 11);
+    assert.equal(listedTools.length, 12);
     const destructiveTools = new Set([
       "board_post",
       "dashboard_save_entry",

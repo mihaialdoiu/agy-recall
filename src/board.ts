@@ -14,6 +14,25 @@ const REAP_GUARD_STALE_MS = 5_000;
 const LOCK_WAIT_TIMEOUT_MS = 2_000;
 const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
 
+const SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: "GitHub token", re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+  { label: "AWS access key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: "PEM private key", re: /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----/ },
+  { label: "API secret key", re: /\bsk-(?:live|test|proj|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b/ },
+  { label: "Slack token", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
+  { label: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { label: "JWT", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+];
+
+export function detectSecretPattern(text: string): string | null {
+  const s = String(text || "");
+  if (!s) return null;
+  for (const { label, re } of SECRET_PATTERNS) {
+    if (re.test(s)) return label;
+  }
+  return null;
+}
+
 export function isValidBoardKey(rawKey: string): boolean {
   return KEY_RE.test(String(rawKey || "").trim());
 }
@@ -528,6 +547,14 @@ export function boardPostResult(opts: BoardPostOptions): ToolResult {
       if (!body) {
         return {
           text: `Error: body is required when creating or updating board key "${key}".`,
+          isError: true,
+        };
+      }
+
+      const secretLabel = detectSecretPattern(String(opts.title ?? "")) || detectSecretPattern(body);
+      if (secretLabel) {
+        return {
+          text: `Error: Refusing to save board entry — detected potential secret (${secretLabel}). Remove credentials before posting to the blackboard.`,
           isError: true,
         };
       }

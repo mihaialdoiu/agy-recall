@@ -1191,7 +1191,8 @@ function buildSessionStartSnapshotWithMeta(payload = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const boardsHome = resolveBoardsHome(opts.boardsHome);
   const includeSiblingHint = opts.includeSiblingHint !== void 0 ? opts.includeSiblingHint : (process.env.AGY_RECALL_SIBLING_HINT ?? process.env.AGY_MEMORY_SIBLING_HINT) !== "0";
-  const { entries: catalog } = loadMultiClientCatalog(opts.overrideDataDir || "");
+  const catalogOverride = opts.overrideDataDir || (!includeSiblingHint && hintDataDir ? hintDataDir : "");
+  const { entries: catalog } = loadMultiClientCatalog(catalogOverride);
   const ctx = resolveConversationContext({
     conversationId: currentId,
     overrideDataDir: opts.overrideDataDir || "",
