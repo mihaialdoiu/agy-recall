@@ -242,11 +242,16 @@ function parseYamlScalar(raw: string): string {
   return s;
 }
 
+export function isBoardEntryExpired(entry: Pick<BoardEntry, "expiresAt">, now = Date.now()): boolean {
+  return typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt <= now;
+}
+
 export function computeBoardRevision(entry: {
   key: string;
   title: string;
   body: string;
   updatedAt: number;
+  expiresAt?: number;
   source?: BoardSourceRef;
 }): string {
   const canonical = JSON.stringify({
@@ -254,6 +259,7 @@ export function computeBoardRevision(entry: {
     title: entry.title,
     body: entry.body,
     updatedAt: entry.updatedAt,
+    ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
     source: entry.source || null,
   });
   return crypto.createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 12);
@@ -264,6 +270,7 @@ export function serializeBoardEntry(entry: {
   title: string;
   body: string;
   updatedAt: number;
+  expiresAt?: number;
   source?: BoardSourceRef;
 }): string {
   const lines = [
@@ -273,6 +280,9 @@ export function serializeBoardEntry(entry: {
     `title: ${yamlScalar(entry.title)}`,
     `updatedAt: ${yamlScalar(new Date(entry.updatedAt).toISOString())}`,
   ];
+  if (typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt > 0) {
+    lines.push(`expiresAt: ${yamlScalar(new Date(entry.expiresAt).toISOString())}`);
+  }
   if (entry.source?.conversationId) {
     lines.push(`sourceClient: ${yamlScalar(entry.source.client)}`);
     lines.push(`sourceSession: ${yamlScalar(entry.source.conversationId)}`);
@@ -299,6 +309,7 @@ export function parseBoardEntryFile(filePath: string, scope: ScopeKey): BoardEnt
   let key = slug;
   let title = "";
   let updatedAt = Math.floor(st.mtimeMs || Date.now());
+  let expiresAt: number | undefined;
   let sourceClient: ClientKind = "cli";
   let sourceSession = "";
   let sourceStep: number | undefined;
@@ -322,6 +333,9 @@ export function parseBoardEntryFile(filePath: string, scope: ScopeKey): BoardEnt
         } else if (k === "updatedAt") {
           const parsed = Date.parse(parseYamlScalar(v));
           if (!Number.isNaN(parsed)) updatedAt = parsed;
+        } else if (k === "expiresAt") {
+          const parsed = Date.parse(parseYamlScalar(v));
+          if (!Number.isNaN(parsed)) expiresAt = parsed;
         } else if (k === "sourceClient") {
           const c = parseYamlScalar(v) as ClientKind;
           if (c === "app" || c === "cli" || c === "ide" || c === "custom") sourceClient = c;
@@ -339,13 +353,14 @@ export function parseBoardEntryFile(filePath: string, scope: ScopeKey): BoardEnt
     ? { client: sourceClient, conversationId: sourceSession, ...(sourceStep !== undefined ? { step: sourceStep } : {}) }
     : undefined;
 
-  const revision = computeBoardRevision({ key, title, body, updatedAt, source });
+  const revision = computeBoardRevision({ key, title, body, updatedAt, expiresAt, source });
   return {
     key,
     title,
     body,
     revision,
     updatedAt,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
     scope,
     source,
     filePath,
@@ -385,12 +400,19 @@ export function formatBoardEntryBlock(entry: BoardEntry, includeScopeBadge = fal
     ? ` · from ${entry.source.conversationId.slice(0, 8)}${entry.source.step !== undefined ? `#${entry.source.step}` : ""}`
     : "";
   const iso = new Date(entry.updatedAt).toISOString().slice(0, 16).replace("T", " ");
-  return `## ${entry.key}${scopeTag}${titlePart}\nMeta: rev=${entry.revision} · updated=${iso}Z${srcPart}\nPath: ${entry.filePath}\n${entry.body}`;
+  const expPart =
+    entry.expiresAt !== undefined
+      ? isBoardEntryExpired(entry)
+        ? " · EXPIRED"
+        : ` · expires=${new Date(entry.expiresAt).toISOString().slice(0, 10)}`
+      : "";
+  return `## ${entry.key}${scopeTag}${titlePart}\nMeta: rev=${entry.revision} · updated=${iso}Z${expPart}${srcPart}\nPath: ${entry.filePath}\n${entry.body}`;
 }
 
 export interface BoardReadOptions {
   scope: ScopeKey;
   includeGlobal?: boolean;
+  includeExpired?: boolean;
   keys?: string[];
   query?: string;
   offset?: number;
@@ -416,6 +438,14 @@ export function boardReadResult(opts: BoardReadOptions): ToolResult {
     entries.sort((a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
   }
 
+  let hiddenExpired = 0;
+  if (!opts.includeExpired) {
+    const now = Date.now();
+    const active = entries.filter((e) => !isBoardEntryExpired(e, now));
+    hiddenExpired = entries.length - active.length;
+    entries = active;
+  }
+
   const wantedKeys = (opts.keys || []).map(normalizeBoardKey).filter(Boolean);
   if (wantedKeys.length > 0) {
     const keySet = new Set(wantedKeys);
@@ -432,9 +462,13 @@ export function boardReadResult(opts: BoardReadOptions): ToolResult {
   }
 
   const scopeLabel = formatScopeKey(opts.scope);
+  const expiredNote =
+    hiddenExpired > 0
+      ? ` (${hiddenExpired} expired entry/entries hidden; pass includeExpired=true or prune in Dashboard.)`
+      : "";
   if (entries.length === 0) {
     return {
-      text: `Board empty for ${scopeLabel}${wantedKeys.length > 0 ? ` (keys: ${wantedKeys.join(", ")})` : ""}${q ? ` (query: "${opts.query}")` : ""}.`,
+      text: `Board empty for ${scopeLabel}${wantedKeys.length > 0 ? ` (keys: ${wantedKeys.join(", ")})` : ""}${q ? ` (query: "${opts.query}")` : ""}.${expiredNote}`,
       isError: false,
     };
   }
@@ -476,6 +510,9 @@ export function boardReadResult(opts: BoardReadOptions): ToolResult {
   if (remaining > 0) {
     blocks.push(`\n\n(${remaining} more entry/entries omitted at entry boundary; call board_read with offset=${startOffset + shownCount}.)`);
   }
+  if (expiredNote) {
+    blocks.push(`\n\n${expiredNote.trim()}`);
+  }
 
   return { text: blocks.join(""), isError: false };
 }
@@ -485,6 +522,7 @@ export interface BoardPostOptions {
   key: string;
   title?: string;
   body?: string;
+  ttlDays?: number;
   delete?: boolean;
   expectedRevision?: string;
   source?: BoardSourceRef;
@@ -579,20 +617,37 @@ export function boardPostResult(opts: BoardPostOptions): ToolResult {
         };
       }
 
+      if (opts.ttlDays !== undefined) {
+        if (!Number.isFinite(opts.ttlDays) || opts.ttlDays < 0 || opts.ttlDays > 3650) {
+          return {
+            text: `Error: Invalid ttlDays "${String(opts.ttlDays)}". Use a number between 0 (no expiry) and 3650.`,
+            isError: true,
+          };
+        }
+      }
+
       const title = String(opts.title ?? "").trim() || existing?.title || key;
       const updatedAt = Date.now();
+      let expiresAt: number | undefined;
+      if (opts.ttlDays !== undefined) {
+        expiresAt = opts.ttlDays > 0 ? updatedAt + Math.round(opts.ttlDays * 86_400_000) : undefined;
+      } else {
+        expiresAt = existing?.expiresAt;
+      }
       const serialized = serializeBoardEntry({
         key,
         title,
         body,
         updatedAt,
+        expiresAt,
         source: opts.source,
       });
       writeFileAtomic(entryPath, serialized);
       const saved = parseBoardEntryFile(entryPath, opts.scope)!;
       const verb = existing ? "Updated" : "Created";
+      const expLine = saved.expiresAt !== undefined ? `\nExpires: ${new Date(saved.expiresAt).toISOString()}` : "";
       return {
-        text: `${verb} board key "${saved.key}" in ${scopeLabel}\nRevision: ${saved.revision}\nPath: ${saved.filePath}`,
+        text: `${verb} board key "${saved.key}" in ${scopeLabel}\nRevision: ${saved.revision}${expLine}\nPath: ${saved.filePath}`,
         isError: false,
       };
     });
@@ -602,6 +657,53 @@ export function boardPostResult(opts: BoardPostOptions): ToolResult {
       isError: true,
     };
   }
+}
+
+export function pruneExpiredBoardEntries(
+  boardsHome = resolveBoardsHome(),
+  now = Date.now(),
+): { prunedCount: number; prunedKeys: string[] } {
+  const boardsRoot = path.join(resolveBoardsHome(boardsHome), "boards");
+  const prunedKeys: string[] = [];
+  if (!fs.existsSync(boardsRoot)) {
+    return { prunedCount: 0, prunedKeys };
+  }
+
+  let boardDirs: string[];
+  try {
+    boardDirs = fs.readdirSync(boardsRoot).filter((d) => !d.startsWith("."));
+  } catch {
+    return { prunedCount: 0, prunedKeys };
+  }
+
+  for (const dirName of boardDirs) {
+    const entriesDir = path.join(boardsRoot, dirName, "entries");
+    let files: string[];
+    try {
+      files = fs.readdirSync(entriesDir).filter((f) => f.endsWith(".md") && !f.startsWith("."));
+    } catch {
+      continue;
+    }
+    for (const fileName of files) {
+      const key = path.basename(fileName, ".md");
+      if (!isValidBoardKey(key)) continue;
+      const entryPath = path.join(entriesDir, fileName);
+      const parsed = parseBoardEntryFile(entryPath, { kind: "global" });
+      if (!parsed || !isBoardEntryExpired(parsed, now)) continue;
+      try {
+        withPerKeyLock(entriesDir, key, () => {
+          const recheck = fs.existsSync(entryPath) ? parseBoardEntryFile(entryPath, { kind: "global" }) : null;
+          if (recheck && isBoardEntryExpired(recheck, now)) {
+            fs.unlinkSync(entryPath);
+            prunedKeys.push(`${dirName}/${key}`);
+          }
+        });
+      } catch {
+        // Skip locked entry
+      }
+    }
+  }
+  return { prunedCount: prunedKeys.length, prunedKeys };
 }
 
 export interface MigrateLegacyNotesResult {

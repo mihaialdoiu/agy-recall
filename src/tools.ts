@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { boardPostResult, boardReadResult } from "./board.js";
+import { boardPostResult, boardReadResult, pruneExpiredBoardEntries } from "./board.js";
 import { collectDashboardState, DASHBOARD_RESOURCE_URI, saveScopeLabel } from "./dashboard.js";
 import { formatScopeKey, parseExplicitScopeKey } from "./scope.js";
 import { searchSessionsResult } from "./search.js";
@@ -57,6 +57,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         scope: { type: "string", default: "all", description: "'all' (project+global), 'project', 'global', or explicit scope key." },
         keys: { type: "array", items: { type: "string" }, description: "Optional entry keys to fetch." },
         query: { type: "string", description: "Optional AND filter." },
+        includeExpired: { type: "boolean", default: false, description: "Include expired handoff entries." },
         offset: { type: "integer", minimum: 0, description: "Entry paging offset." },
         maxChars: { type: "integer", minimum: 200, maximum: 8200, description: "Char cap (default 8200)." },
       },
@@ -82,6 +83,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         conversationId: { type: "string", description: "Current session UUID from [agy-recall] header." },
         step: { type: "integer", minimum: 0, description: "Optional source step." },
         scope: { type: "string", default: "project", description: "'project' (default), 'global', or explicit scope key." },
+        ttlDays: { type: "number", minimum: 0, maximum: 3650, description: "Optional TTL in days for temporary handoffs (0 clears TTL)." },
         expectedRevision: { type: "string", description: "12-char revision hash for updates/deletes." },
         delete: { type: "boolean", default: false, description: "Set true with expectedRevision to remove entry." },
       },
@@ -91,13 +93,13 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "search_sessions",
     description:
-      "List or search local Antigravity sessions (App/CLI/IDE). Omit query to list. Modes: 'text' (replies/artifacts/Swarm), 'file_history' (writes vs reads), 'error_history' (failed commands/tests — use even with a filename). Pass conversationId to scope to current project or allScopes=true for all projects.",
+      "List or search local Antigravity sessions (App/CLI/IDE). Omit query to list. Modes: 'text' (exact AND), 'bm25' (Porter-stemmed FTS5 + BM25 ranking), 'file_history' (writes vs reads), 'error_history' (failed commands/tests). Pass conversationId to scope to current project or allScopes=true for all projects.",
     annotations: { title: "List or Search Past Sessions", ...READ_ONLY_LOCAL },
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "AND keywords, regex, file path, or error text. Omit in text mode to list." },
-        mode: { type: "string", enum: ["text", "file_history", "error_history"], default: "text", description: "'text', 'file_history', or 'error_history'." },
+        mode: { type: "string", enum: ["text", "bm25", "file_history", "error_history"], default: "text", description: "'text', 'bm25', 'file_history', or 'error_history'." },
         scope: { type: "string", enum: ["all", "user", "assistant", "artifacts", "swarm"], default: "all", description: "Text sub-scope." },
         regex: { type: "boolean", default: false, description: "Case-insensitive regex in text mode." },
         conversationId: { type: "string", description: "Current session UUID (restricts to project scope and excludes self)." },
@@ -186,6 +188,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         key: { type: "string" },
         title: { type: "string" },
         body: { type: "string" },
+        ttlDays: { type: "number", minimum: 0, maximum: 3650 },
         expectedRevision: { type: "string" },
       },
       required: ["scopeKey", "key", "body"],
@@ -221,7 +224,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       properties: {
         query: { type: "string" },
-        mode: { type: "string", enum: ["text", "file_history", "error_history"], default: "text" },
+        mode: { type: "string", enum: ["text", "bm25", "file_history", "error_history"], default: "text" },
         scopeKey: { type: "string" },
         allScopes: { type: "boolean", default: true },
         maxSessions: { type: "integer", minimum: 1, maximum: 25, default: 10 },
@@ -278,6 +281,22 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         maxChars: { type: "integer", minimum: 200, maximum: 8200, default: 8200 },
       },
       required: ["sessionId"],
+    },
+  },
+  {
+    name: "dashboard_prune_expired",
+    description: "App-only: permanently remove expired blackboard handoff entries across all boards.",
+    annotations: {
+      title: "Dashboard Prune Expired",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {},
     },
   },
 ];
@@ -420,10 +439,15 @@ export function executeToolResult(
         : typeof args.keys === "string" && args.keys.trim()
           ? args.keys.split(",").map((s) => s.trim()).filter(Boolean)
           : undefined;
+      const includeExpiredFlag = parseStrictBool(args.includeExpired, "includeExpired");
+      if (includeExpiredFlag.error) {
+        return recordToolTelemetry(name, t0, { text: includeExpiredFlag.error, isError: true }, "unresolved", boardsHome);
+      }
       const query = asString(args.query);
       const res = boardReadResult({
         scope: resolved.scope,
         includeGlobal: resolved.includeGlobal,
+        includeExpired: includeExpiredFlag.value,
         keys,
         query,
         offset: asOptionalNumber(args.offset),
@@ -457,6 +481,7 @@ export function executeToolResult(
         key,
         title: asString(args.title),
         body: asString(args.body),
+        ttlDays: asOptionalNumber(args.ttlDays),
         delete: deleteFlag.value,
         expectedRevision: asString(args.expectedRevision),
         source,
@@ -594,6 +619,7 @@ export function executeToolResult(
         key: asString(args.key),
         title: asString(args.title),
         body: asString(args.body),
+        ttlDays: asOptionalNumber(args.ttlDays),
         expectedRevision: asString(args.expectedRevision),
         boardsHome,
       });
@@ -716,6 +742,19 @@ export function executeToolResult(
           bytes,
           estTokens,
         },
+      };
+    }
+    case "dashboard_prune_expired": {
+      const pruned = pruneExpiredBoardEntries(boardsHome);
+      const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+      const msg =
+        pruned.prunedCount > 0
+          ? `Pruned ${pruned.prunedCount} expired entry/entries.`
+          : "No expired entries to prune.";
+      return {
+        text: msg,
+        isError: false,
+        structuredContent: { ok: true, prunedCount: pruned.prunedCount, message: msg, state },
       };
     }
     default:

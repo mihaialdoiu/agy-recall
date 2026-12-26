@@ -17,6 +17,8 @@ interface BoardEntryView {
   body: string;
   revision: string;
   updatedAt: number;
+  expiresAt?: number;
+  isExpired?: boolean;
   bytes: number;
   estTokens: number;
   source?: BoardSourceRef;
@@ -31,6 +33,7 @@ interface BoardSummaryView {
   dirName: string;
   editable: boolean;
   entryCount: number;
+  expiredCount?: number;
   totalBytes: number;
   estTokens: number;
   snapshotMode: "empty" | "inline" | "index";
@@ -95,6 +98,7 @@ interface DashboardStateView {
   currentScope: string;
   inlineBoardCapBytes: number;
   totalEntries: number;
+  totalExpiredEntries?: number;
   boards: BoardSummaryView[];
   archive: {
     totalSessions: number;
@@ -106,6 +110,7 @@ interface DashboardStateView {
     nodeVersion: string;
     sqliteBackend: string;
     rgAvailable: boolean;
+    ftsIndex?: { available: boolean; indexedSessions: number; sizeBytes: number };
   };
   baselineTokens: {
     rulesBytes: number;
@@ -248,11 +253,14 @@ function buildAppShell(): {
   entryScopeSelect: HTMLSelectElement;
   entryKeyInput: HTMLInputElement;
   entryTitleInput: HTMLInputElement;
+  entryTtlInput: HTMLInputElement;
   entryBodyInput: HTMLTextAreaElement;
   entryFormError: HTMLElement;
   deleteDialog: HTMLDialogElement;
   deleteDialogText: HTMLElement;
   clearDialog: HTMLDialogElement;
+  pruneDialog: HTMLDialogElement;
+  pruneDialogText: HTMLElement;
   renameDialog: HTMLDialogElement;
   renameDialogMeta: HTMLElement;
   renameLabelInput: HTMLInputElement;
@@ -348,6 +356,15 @@ function buildAppShell(): {
     type: "text",
     placeholder: "Optional short title",
   });
+  const entryTtlInput = el("input", {
+    id: "entry-ttl",
+    class: "input",
+    type: "number",
+    min: "0",
+    max: "3650",
+    step: "any",
+    placeholder: "Never (leave blank or 0 to clear)",
+  });
   const entryBodyInput = el("textarea", {
     id: "entry-body",
     class: "textarea",
@@ -375,6 +392,10 @@ function buildAppShell(): {
       entryTitleInput,
     ]),
     el("div", { class: "form-field" }, [
+      el("label", { for: "entry-ttl" }, ["TTL in days (optional, for temporary handoffs)"]),
+      entryTtlInput,
+    ]),
+    el("div", { class: "form-field" }, [
       el("label", { for: "entry-body" }, ["Body (Markdown)"]),
       entryBodyInput,
     ]),
@@ -400,8 +421,15 @@ function buildAppShell(): {
     const key = (editingEntry ? editingEntry.key : entryKeyInput.value).trim().toLowerCase();
     const title = entryTitleInput.value.trim();
     const body = entryBodyInput.value.trim();
+    const rawTtl = entryTtlInput.value.trim();
+    const parsedTtl = rawTtl !== "" ? Number(rawTtl) : undefined;
     if (!scopeKey || !key || !body) {
       entryFormError.textContent = "Scope, key, and body are required.";
+      entryFormError.hidden = false;
+      return;
+    }
+    if (parsedTtl !== undefined && (!Number.isFinite(parsedTtl) || parsedTtl < 0 || parsedTtl > 3650)) {
+      entryFormError.textContent = "TTL must be between 0 and 3650 days.";
       entryFormError.hidden = false;
       return;
     }
@@ -414,6 +442,7 @@ function buildAppShell(): {
           key,
           title,
           body,
+          ...(parsedTtl !== undefined ? { ttlDays: parsedTtl } : {}),
           ...(editingEntry ? { expectedRevision: editingEntry.expectedRevision } : {}),
         },
       });
@@ -625,6 +654,37 @@ function buildAppShell(): {
   });
 
   root.appendChild(inspectorDialog);
+
+  // Native modal: prune expired handoffs confirmation
+  const pruneDialogText = el("p", { style: "margin:0;color:var(--fg-secondary);" }, []);
+  const pruneForm = el("form", { method: "dialog", class: "dialog-body" }, [
+    el("h1", { id: "prune-dialog-title", class: "dialog-title" }, ["Prune expired handoffs?"]),
+    pruneDialogText,
+    el("div", { class: "dialog-actions" }, [
+      el("button", { type: "submit", value: "cancel", class: "btn", autofocus: true }, ["Cancel"]),
+      el("button", { type: "submit", value: "prune", class: "btn btn-danger" }, ["Prune Expired"]),
+    ]),
+  ]);
+  const pruneDialog = el("dialog", { id: "prune-dialog", "aria-labelledby": "prune-dialog-title" }, [pruneForm]);
+  pruneDialog.addEventListener("close", async () => {
+    const choice = pruneDialog.returnValue;
+    pruneDialog.returnValue = "";
+    if (choice !== "prune") return;
+    isBusy = true;
+    renderAll();
+    try {
+      const res = await app.callServerTool({ name: "dashboard_prune_expired", arguments: {} });
+      const sc = res.structuredContent as { message?: string; state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      setBanner(res.isError ? "err" : "ok", sc?.message || "Pruned expired entries.");
+    } catch (err) {
+      setBanner("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      isBusy = false;
+      renderAll();
+    }
+  });
+  root.appendChild(pruneDialog);
   document.body.replaceChildren(root);
 
   return {
@@ -638,11 +698,14 @@ function buildAppShell(): {
     entryScopeSelect,
     entryKeyInput,
     entryTitleInput,
+    entryTtlInput,
     entryBodyInput,
     entryFormError,
     deleteDialog,
     deleteDialogText,
     clearDialog,
+    pruneDialog,
+    pruneDialogText,
     renameDialog,
     renameDialogMeta,
     renameLabelInput,
@@ -776,6 +839,11 @@ function openEntryModal(entry: BoardEntryView | null): void {
     ui.entryKeyInput.value = entry.key;
     ui.entryKeyInput.disabled = true;
     ui.entryTitleInput.value = entry.title === entry.key ? "" : entry.title;
+    ui.entryTtlInput.value = "";
+    ui.entryTtlInput.placeholder =
+      entry.expiresAt !== undefined
+        ? `Keep current (${new Date(entry.expiresAt).toISOString().slice(0, 10)}), or 0 to clear`
+        : "Never (leave blank or 0 to clear)";
     ui.entryBodyInput.value = entry.body;
   } else {
     editingEntry = null;
@@ -791,6 +859,8 @@ function openEntryModal(entry: BoardEntryView | null): void {
     ui.entryKeyInput.value = "";
     ui.entryKeyInput.disabled = false;
     ui.entryTitleInput.value = "";
+    ui.entryTtlInput.value = "";
+    ui.entryTtlInput.placeholder = "Never (leave blank or 0 to clear)";
     ui.entryBodyInput.value = "";
   }
   ui.entryDialog.showModal();
@@ -883,6 +953,11 @@ function renderOverviewPanel(): HTMLElement {
       el("span", { class: "pill" }, [
         `ripgrep: ${state.backends.rgAvailable ? "enabled" : "JS fallback"}`,
       ]),
+      el("span", { class: "pill" }, [
+        state.backends.ftsIndex?.available
+          ? `FTS5: ${state.backends.ftsIndex.indexedSessions} sessions (${fmtBytes(state.backends.ftsIndex.sizeBytes)})`
+          : "FTS5: unavailable",
+      ]),
       el("span", { class: "pill" }, [`Errors: ${t.errorCount}`]),
       el("span", { class: "pill" }, [`Incomplete scans: ${t.incompleteCount}`]),
     ]),
@@ -926,7 +1001,7 @@ function renderMemoryPanel(): HTMLElement {
   }
   wrap.appendChild(pillRow);
 
-  // Search box
+  // Search box + Prune Expired button
   const filterInput = el("input", {
     type: "search",
     class: "input",
@@ -938,7 +1013,17 @@ function renderMemoryPanel(): HTMLElement {
     memoryQuery = filterInput.value;
     renderMemoryEntriesInto(entriesContainer);
   });
-  wrap.appendChild(el("div", { class: "toolbar" }, [filterInput]));
+  const expiredTotal = state.totalExpiredEntries ?? 0;
+  const pruneBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm btn-danger",
+    disabled: expiredTotal === 0,
+  }, [`Prune Expired (${expiredTotal})`]);
+  pruneBtn.addEventListener("click", () => {
+    ui.pruneDialogText.textContent = `Permanently delete ${expiredTotal} expired handoff entry/entries across all boards? Active entries are not affected.`;
+    ui.pruneDialog.showModal();
+  });
+  wrap.appendChild(el("div", { class: "toolbar" }, [filterInput, pruneBtn]));
 
   const entriesContainer = el("div", { class: "panel-inner" });
   renderMemoryEntriesInto(entriesContainer);
@@ -1031,7 +1116,23 @@ function renderMemoryEntriesInto(container: HTMLElement): void {
           ? ` · from ${entry.source.conversationId.slice(0, 8)}${entry.source.step !== undefined ? `#${entry.source.step}` : ""}`
           : "";
 
-        const isStale = Date.now() - entry.updatedAt > 30 * 24 * 3600 * 1000;
+        const nowMs = Date.now();
+        const isExpired = Boolean(entry.isExpired || (entry.expiresAt !== undefined && entry.expiresAt <= nowMs));
+        const daysLeft =
+          !isExpired && entry.expiresAt !== undefined
+            ? Math.max(0, Math.ceil((entry.expiresAt - nowMs) / 86_400_000))
+            : null;
+        const isStale = !isExpired && entry.expiresAt === undefined && nowMs - entry.updatedAt > 30 * 24 * 3600 * 1000;
+        const ttlBadge = isExpired
+          ? el("span", { class: "badge badge-err", title: "Expired — hidden from SessionStart and default board_read" }, ["expired"])
+          : daysLeft !== null
+            ? el("span", {
+                class: `badge ${daysLeft <= 2 ? "badge-warn" : "badge-info"}`,
+                title: `Expires ${new Date(entry.expiresAt!).toISOString().slice(0, 10)}`,
+              }, [`ttl ${daysLeft}d`])
+            : isStale
+              ? el("span", { class: "badge badge-warn", title: "Untouched for over 30 days" }, ["stale"])
+              : null;
         list.appendChild(
           el("article", { class: "entry-card" }, [
             el("div", { class: "entry-head" }, [
@@ -1041,7 +1142,7 @@ function renderMemoryEntriesInto(container: HTMLElement): void {
                     entry.key,
                     entry.title && entry.title !== entry.key ? ` — ${entry.title}` : "",
                   ]),
-                  isStale ? el("span", { class: "badge badge-warn", title: "Untouched for over 30 days" }, ["stale"]) : null,
+                  ttlBadge,
                 ]),
                 el("div", { class: "entry-meta" }, [
                   `rev=${entry.revision} · ${fmtRelative(entry.updatedAt)} · ${fmtBytes(entry.bytes)} (~${fmtNum(entry.estTokens)} tok)${srcText}`,
@@ -1236,6 +1337,7 @@ function renderArchivePanel(): HTMLElement {
   });
   const modeSelect = el("select", { class: "select", "aria-label": "Search mode" }, [
     el("option", { value: "text" }, ["text"]),
+    el("option", { value: "bm25" }, ["bm25 (stemmed)"]),
     el("option", { value: "file_history" }, ["file_history"]),
     el("option", { value: "error_history" }, ["error_history"]),
   ]);
