@@ -16,7 +16,7 @@
 
 ## Highlights
 
-- **Project & Global Blackboards** — Store durable rules, architectural decisions, and personal cross-project preferences as local Markdown entries. Active entries are injected at `SessionStart` (inline up to `1,536 B`, collapsing to a key index when larger), with optional `ttlDays` expiry for temporary handoffs and a built-in secret-pattern guard.
+- **Project & Global Blackboards** — Store durable rules, architectural decisions, and personal cross-project preferences as local Markdown entries. Active entries are injected at `SessionStart` with optional `ttlDays` expiry for temporary handoffs and a built-in secret-pattern guard.
 - **Multi-Surface Session Archive** — Read-only recall across Antigravity **App**, **CLI**, and **IDE** conversations, artifacts, and Swarm boards. Search with exact `text`, Porter-stemmed FTS5 **`bm25`**, `file_history`, or `error_history` modes, accelerated by `ripgrep` and a persistent SQLite trace cache.
 - **In-Antigravity Memory Dashboard** — Built-in MCP App rendered in the side pane or left sidebar with zero background servers:
   - **Overview & Costs** — Shared entry counts, archive coverage, p50/p95 latency, estimated token spend, fixed overhead breakdown, and backend status.
@@ -66,4 +66,4 @@ npm install; npm run build
 
 MIT License — see [LICENSE](./LICENSE).
 
-`agy-recall` is a standalone derivative of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, append-only latency/token telemetry, FTS5 Porter BM25 search, persistent trace caching, ripgrep regex/deduplication, blackboard TTL expiry and secret guards, lazy MCP schema defaults, and multi-folder project auto-labeling with custom display names.
+`agy-recall` is a standalone fork of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, append-only latency/token telemetry, FTS5 Porter BM25 search, persistent trace caching, ripgrep regex/deduplication, blackboard TTL expiry and secret guards, lazy MCP schema defaults, and multi-folder project auto-labeling with custom display names.
