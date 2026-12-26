@@ -1,7 +1,5 @@
 # Empirical Benchmark & Iteration Report (`v0.1.0` -> `v0.4.1`)
 
-[English](BENCHMARK_REPORT.md) · [简体中文](BENCHMARK_REPORT.zh-CN.md)
-
 This report tracks every controlled headless `agy -p` benchmark from **`v0.1.0`** through **`v0.4.1`**: where earlier builds failed or regressed against baseline, the transcript-level root causes we fixed, and the verified before/after gains across **150+ real isolated `agy -p` runs** (covering both `gemini-3.8-flash-medium` and `claude-sonnet-5-5-medium`).
 
 All workspace paths, real session IDs, and private project terms are anonymized.

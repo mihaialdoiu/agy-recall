@@ -1,71 +1,69 @@
-# agy-recall
+<div align="center">
+  <img src="./assets/logo.svg" alt="agy-recall logo" width="64" height="64" />
+  <h1>agy-recall</h1>
+  <p>Persistent cross-project memory, session search, and an in-app observability dashboard for Google Antigravity (App, CLI, and IDE).</p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node >=20" />
+    <img src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" alt="Zero runtime dependencies" />
+    <img src="https://img.shields.io/badge/network-none%20(100%25%20local)-informational.svg" alt="100% local" />
+  </p>
+</div>
 
-Project Blackboard, Verbatim Session Archive, and In-Antigravity **Memory Dashboard** MCP plugin for Google Antigravity (App, CLI, and IDE).
+<p align="center">
+  <img src="./assets/dashboard-preview.png" alt="agy-recall Memory Dashboard" width="900" />
+</p>
 
-100% local, zero runtime dependencies, zero network access.
+## Highlights
 
-## Features
-
-- **Project & Global Blackboards (`board_read` / `board_post`)**: Store durable conventions, accepted architecture decisions, and open handoffs as atomic, revision-checked Markdown entries under `~/.gemini/agy-recall/boards/`.
-- **Scoped `SessionStart` injection**: Injects active board entries inline up to `1,536 B` (~384 tokens), automatically collapsing to a key index when larger.
-- **Verbatim Session Archive (`search_sessions` / `read_session`)**: Reads local Antigravity App, CLI, and IDE sessions strictly read-only with `ripgrep` pre-filtering and `32 MB / 2.5 s` scan budgets. Supports `text`, `file_history`, and `error_history` modes.
-- **In-Antigravity Memory Dashboard (MCP App)**: Interactive UI rendered directly in the side pane (`+` -> **Memory Dashboard**) or left sidebar (**Memory Dashboard**), with zero background server:
-  - **Overview & Costs** — KPIs, fixed baseline token overhead (`AGENTS.md` + eager schemas + lazy savings), and runtime backend status.
-  - **Shared Memory** — Browse, filter, create, edit, and delete Global and per-project entries with inline-vs-index byte meters.
-  - **Latency & Audit** — 7-day estimated token bar chart, p50/p95 latency per operation, recent 80-event audit log, and Clear Log control.
-  - **Archive & Search** — Live search playground (reports exact `ms`, bytes, and est. tokens without polluting telemetry), per-project session coverage, dominant parent folder auto-labeling for multi-folder projects, and inline **Rename** overrides stored in `~/.gemini/agy-recall/scope-labels.json`.
-- **Append-only Telemetry**: Logs `SessionStart` and core tool latency/token estimates to `~/.gemini/agy-recall/telemetry.jsonl` (`0600` perms, auto-rotated at 2 MiB; disable with `AGY_RECALL_TELEMETRY=0`).
-- **Low Token Baseline**: Keeps `board_read` and `board_post` eager and marks `search_sessions`, `read_session`, and `memory_dashboard` lazy (`"eager": false`), saving ~950 tokens per turn on tool schemas.
-
-## Requirements
-
-- Node.js `>= 20` (Node `22.5+` / `24+` recommended for built-in `node:sqlite`)
-- Optional: `ripgrep` (`rg`) for accelerated transcript pre-filtering
+- **Project & Global Blackboards** — Store durable rules, architectural decisions, and personal cross-project preferences as local Markdown entries. Active entries are injected at `SessionStart` (inline up to `1,536 B`, collapsing to a key index when larger), with optional `ttlDays` expiry for temporary handoffs and a built-in secret-pattern guard.
+- **Multi-Surface Session Archive** — Read-only recall across Antigravity **App**, **CLI**, and **IDE** conversations, artifacts, and Swarm boards. Search with exact `text`, Porter-stemmed FTS5 **`bm25`**, `file_history`, or `error_history` modes, accelerated by `ripgrep` and a persistent SQLite trace cache.
+- **In-Antigravity Memory Dashboard** — Built-in MCP App rendered in the side pane or left sidebar with zero background servers:
+  - **Overview & Costs** — Shared entry counts, archive coverage, p50/p95 latency, estimated token spend, fixed overhead breakdown, and backend status.
+  - **Shared Memory** — Browse, filter, create, edit, delete, and prune expired entries with inline-cap meters.
+  - **Latency & Audit** — 7-day token chart, per-operation latency table, and recent audit log.
+  - **Archive & Search** — Live search playground, per-project coverage (with multi-folder auto-labeling and custom display-name overrides), and a zero-token **Session Inspector**.
+- **Low Token Footprint & Private by Design** — Heavy tools load lazily (`"eager": false`), keeping fixed baseline overhead at ~634 tokens/turn. Runs 100% locally with zero runtime dependencies and zero outbound network calls.
 
 ## Installation
 
-From a local clone:
+### Prerequisites
+
+- Node.js `>= 20` (Node `22.5+` / `24+` recommended for built-in `node:sqlite`)
+- Optional: `ripgrep` (`rg`) for faster transcript pre-filtering
+
+### macOS / Linux
 
 ```sh
-npm install
-npm run build
+git clone https://github.com/mihaialdoiu/agy-recall.git
+cd agy-recall
+npm install && npm run build
 ./install.sh
-./install.sh doctor
 ```
 
-Or on Windows PowerShell:
+### Windows (PowerShell)
 
 ```powershell
-npm install
-npm run build
+git clone https://github.com/mihaialdoiu/agy-recall.git
+cd agy-recall
+npm install; npm run build
 .\install.ps1
-.\install.ps1 doctor
 ```
 
-### Configuration (Environment Variables)
+## Verify It's Working
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `AGY_RECALL_HOME` | `~/.gemini/agy-recall` | Override storage root for boards, telemetry, and custom project labels. |
-| `AGY_RECALL_DATA_DIR` | auto-discovered | Override Antigravity client data directory. |
-| `AGY_RECALL_TELEMETRY` | enabled | Set to `0` to disable `telemetry.jsonl` recording. |
-| `AGY_RECALL_SIBLING_HINT` | enabled | Set to `0` to omit the sibling-session hint on `SessionStart`. |
-| `AGY_RECALL_SQLITE_TIMEOUT_MS` | `1000` | Read-only SQLite busy timeout (50–30000 ms). |
-| `AGY_RECALL_DASHBOARD_HTML` | bundled `dist/dashboard.html` | Override dashboard HTML path for local UI iteration. |
-
-*(Legacy `AGY_MEMORY_*` environment variable names remain supported as fallbacks.)*
-
-## Development
-
-```sh
-npm run typecheck
-npm run build
-npm test
-npm run validate
-```
+1. **Run diagnostics:**
+   ```sh
+   ./install.sh doctor
+   ```
+   Confirm every check reports `[OK]` (installed plugin, SQLite backend, `ripgrep`, MCP stdio smoke test with dashboard resource, `SessionStart` hook, and `agy plugin validate --strict`).
+2. **Open the dashboard:**
+   Click **`+`** in Antigravity's side pane and select **Memory Dashboard** (or open it from the left sidebar). You should see your indexed sessions across App/CLI/IDE and backend health pills.
+3. **Test recall:**
+   In **Archive & Search**, switch the mode to `bm25 (stemmed)` and run a query against a past topic. Results return with exact latency (`ms`) and estimated token size without polluting your telemetry log.
 
 ## License & Attribution
 
 MIT License — see [LICENSE](./LICENSE).
 
-`agy-recall` is a standalone derivative of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, append-only latency/token telemetry, lazy MCP tool schema defaults, Node 24 warning suppression, and multi-folder project auto-labeling with custom display-name overrides.
+`agy-recall` is a standalone derivative of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, append-only latency/token telemetry, FTS5 Porter BM25 search, persistent trace caching, ripgrep regex/deduplication, blackboard TTL expiry and secret guards, lazy MCP schema defaults, and multi-folder project auto-labeling with custom display names.
