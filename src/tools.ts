@@ -265,6 +265,21 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["scopeKey", "label"],
     },
   },
+  {
+    name: "dashboard_read_session",
+    description: "App-only: inspect a single session's digest, artifacts, turns, or swarm messages without spending model tokens.",
+    annotations: { title: "Dashboard Read Session", ...READ_ONLY_LOCAL },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        mode: { type: "string", enum: ["digest", "turns", "artifacts", "swarm"], default: "digest" },
+        maxChars: { type: "integer", minimum: 200, maximum: 8200, default: 8200 },
+      },
+      required: ["sessionId"],
+    },
+  },
 ];
 
 export interface ExecuteToolOptions {
@@ -674,6 +689,33 @@ export function executeToolResult(
         text: msg,
         isError: false,
         structuredContent: { ok: true, message: msg, state },
+      };
+    }
+    case "dashboard_read_session": {
+      const t0 = performance.now();
+      const sessionId = asString(args.sessionId).trim();
+      const mode = asString(args.mode) || "digest";
+      const res = readSessionResult({
+        dataDir,
+        sessionId,
+        mode,
+        maxChars: asOptionalNumber(args.maxChars) ?? 8200,
+      });
+      const durationMs = Math.round((performance.now() - t0) * 10) / 10;
+      const bytes = Buffer.byteLength(res.text, "utf8");
+      const estTokens = estimateTokens(bytes);
+      return {
+        text: res.text,
+        isError: res.isError,
+        structuredContent: {
+          sessionId,
+          mode,
+          text: res.text,
+          isError: res.isError,
+          durationMs,
+          bytes,
+          estTokens,
+        },
       };
     }
     default:

@@ -433,6 +433,23 @@ var CORRUPT_LOCK_GRACE_MS = 2e3;
 var REAP_GUARD_STALE_MS = 5e3;
 var LOCK_WAIT_TIMEOUT_MS = 2e3;
 var SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+var SECRET_PATTERNS = [
+  { label: "GitHub token", re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+  { label: "AWS access key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: "PEM private key", re: /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----/ },
+  { label: "API secret key", re: /\bsk-(?:live|test|proj|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b/ },
+  { label: "Slack token", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
+  { label: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { label: "JWT", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ }
+];
+function detectSecretPattern(text) {
+  const s = String(text || "");
+  if (!s) return null;
+  for (const { label, re } of SECRET_PATTERNS) {
+    if (re.test(s)) return label;
+  }
+  return null;
+}
 function isValidBoardKey(rawKey) {
   return KEY_RE.test(String(rawKey || "").trim());
 }
@@ -870,6 +887,13 @@ function boardPostResult(opts) {
       if (!body) {
         return {
           text: `Error: body is required when creating or updating board key "${key}".`,
+          isError: true
+        };
+      }
+      const secretLabel = detectSecretPattern(String(opts.title ?? "")) || detectSecretPattern(body);
+      if (secretLabel) {
+        return {
+          text: `Error: Refusing to save board entry \u2014 detected potential secret (${secretLabel}). Remove credentials before posting to the blackboard.`,
           isError: true
         };
       }
@@ -3030,6 +3054,11 @@ function collectDashboardState(opts = {}, toolDefs = []) {
     }
   }
   const projectBuckets = /* @__PURE__ */ new Map();
+  const unresolvedBucket = {
+    sessionCount: 0,
+    latestUpdatedMs: 0,
+    sessions: []
+  };
   const dirToScope = /* @__PURE__ */ new Map();
   const registerScope = (scope, label) => {
     if (scope.kind === "unresolved") return;
@@ -3039,7 +3068,20 @@ function collectDashboardState(opts = {}, toolDefs = []) {
   };
   registerScope({ kind: "global" }, "Global");
   for (const s of catalog) {
-    if (s.scopeKey.kind === "unresolved") continue;
+    const preview = {
+      sessionId: s.sessionId,
+      shortId: s.shortId,
+      title: s.title || "(untitled)",
+      updatedMs: s.updatedMs,
+      client: s.client,
+      stepCount: s.stepCount
+    };
+    if (s.scopeKey.kind === "unresolved") {
+      unresolvedBucket.sessionCount += 1;
+      if (s.updatedMs > unresolvedBucket.latestUpdatedMs) unresolvedBucket.latestUpdatedMs = s.updatedMs;
+      unresolvedBucket.sessions.push(preview);
+      continue;
+    }
     const sk = formatScopeKey(s.scopeKey);
     let existing = projectBuckets.get(sk);
     if (!existing) {
@@ -3047,12 +3089,14 @@ function collectDashboardState(opts = {}, toolDefs = []) {
         scope: s.scopeKey,
         workspaces: /* @__PURE__ */ new Set(),
         sessionCount: 0,
-        latestUpdatedMs: 0
+        latestUpdatedMs: 0,
+        sessions: []
       };
       projectBuckets.set(sk, existing);
     }
     existing.sessionCount += 1;
     if (s.updatedMs > existing.latestUpdatedMs) existing.latestUpdatedMs = s.updatedMs;
+    existing.sessions.push(preview);
     for (const w of s.workspaces) {
       if (w) existing.workspaces.add(w);
     }
@@ -3067,17 +3111,30 @@ function collectDashboardState(opts = {}, toolDefs = []) {
       const fn = formatWorkspaceLabel(w);
       if (fn && !folderNames.includes(fn)) folderNames.push(fn);
     }
+    const recentSessions = [...info.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8);
     projects.push({
       label,
       scopeKey,
       sessionCount: info.sessionCount,
       latestUpdatedMs: info.latestUpdatedMs,
       workspaces: folderNames,
-      hasCustomLabel: Boolean(customLabels[scopeKey])
+      hasCustomLabel: Boolean(customLabels[scopeKey]),
+      recentSessions
     });
   }
   projects.sort((a, b) => b.latestUpdatedMs - a.latestUpdatedMs);
   const topProjects = projects.slice(0, 20);
+  if (unresolvedBucket.sessionCount > 0) {
+    topProjects.push({
+      label: "Unscoped / Legacy IDE",
+      scopeKey: "unresolved",
+      sessionCount: unresolvedBucket.sessionCount,
+      latestUpdatedMs: unresolvedBucket.latestUpdatedMs,
+      workspaces: [],
+      hasCustomLabel: false,
+      recentSessions: [...unresolvedBucket.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8)
+    });
+  }
   if (currentScopeObj) {
     const currentBucket = projectBuckets.get(currentScope);
     const currentWsList = currentBucket ? [...currentBucket.workspaces] : [];
@@ -3327,7 +3384,82 @@ function resolveToolPath(rawPath, primaryWorkspace) {
 import fs7 from "node:fs";
 import path7 from "node:path";
 var MAX_TRACE_CACHE = 48;
+var MAX_PERSISTENT_TRACE_ROWS = 500;
 var IS_WIN = process.platform === "win32";
+function openPersistentTraceCache() {
+  if (process.env.AGY_RECALL_TRACE_CACHE === "0") return null;
+  const DatabaseSync = getNodeSqliteCtor();
+  if (!DatabaseSync) return null;
+  try {
+    const dbPath = path7.join(resolveBoardsHome(), "trace-cache.db");
+    fs7.mkdirSync(path7.dirname(dbPath), { recursive: true, mode: 448 });
+    const db = new DatabaseSync(dbPath, { timeout: 1e3 });
+    if (typeof db.exec === "function") {
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS trace_cache (file_path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL, doc_json TEXT NOT NULL, updated_at INTEGER NOT NULL);"
+      );
+    }
+    return db;
+  } catch {
+    return null;
+  }
+}
+function readPersistentTraceCache(filePath, size, mtimeMs) {
+  const db = openPersistentTraceCache();
+  if (!db) return null;
+  try {
+    const stmt = db.prepare("SELECT doc_json FROM trace_cache WHERE file_path = ? AND size = ? AND mtime_ms = ? LIMIT 1");
+    const row = typeof stmt.get === "function" ? stmt.get(filePath, size, mtimeMs) : void 0;
+    const raw = row?.doc_json;
+    if (typeof raw !== "string" || !raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.fileEvents) || !Array.isArray(parsed.errorEvents) || !Array.isArray(parsed.passEvents)) {
+      return null;
+    }
+    return {
+      fileEvents: parsed.fileEvents,
+      errorEvents: parsed.errorEvents,
+      passEvents: parsed.passEvents
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+}
+function writePersistentTraceCache(filePath, size, mtimeMs, doc) {
+  const db = openPersistentTraceCache();
+  if (!db) return;
+  try {
+    const now = Date.now();
+    const upsert = db.prepare(
+      "INSERT INTO trace_cache (file_path, size, mtime_ms, doc_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(file_path) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms, doc_json = excluded.doc_json, updated_at = excluded.updated_at"
+    );
+    if (typeof upsert.run === "function") {
+      upsert.run(filePath, size, mtimeMs, JSON.stringify(doc), now);
+    }
+    const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM trace_cache");
+    const cnt = Number((typeof countRow.get === "function" ? countRow.get()?.cnt : 0) ?? 0);
+    if (cnt > MAX_PERSISTENT_TRACE_ROWS) {
+      const prune = db.prepare(
+        "DELETE FROM trace_cache WHERE file_path IN (SELECT file_path FROM trace_cache ORDER BY updated_at ASC LIMIT ?)"
+      );
+      if (typeof prune.run === "function") {
+        prune.run(cnt - MAX_PERSISTENT_TRACE_ROWS);
+      }
+    }
+  } catch {
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+}
 var SINGLE_WRITE_TOOLS = /* @__PURE__ */ new Set([
   "edit_file",
   "write_file",
@@ -3502,6 +3634,24 @@ function extractSessionTraceDoc(entry, budget) {
   if (canReuseExact && cached.eof) {
     return cached.state.doc;
   }
+  if (!cached) {
+    const diskDoc = readPersistentTraceCache(filePath, st.size, st.mtimeMs);
+    if (diskDoc) {
+      lruPutTrace(filePath, {
+        offset: st.size,
+        eof: true,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        state: {
+          doc: diskDoc,
+          lastUser: "",
+          lastAssistant: "",
+          pendingBatch: []
+        }
+      });
+      return diskDoc;
+    }
+  }
   if (canReuseExact && !cached.eof) {
     state = cached.state;
     startOffset = cached.offset;
@@ -3628,6 +3778,9 @@ function extractSessionTraceDoc(entry, budget) {
       size: res.size,
       state
     });
+    if (res.eof) {
+      writePersistentTraceCache(filePath, res.size, res.mtimeMs, state.doc);
+    }
   }
   return state.doc;
 }
@@ -3895,9 +4048,23 @@ function collectEligibleRgFiles(entries, scope) {
   };
   for (const entry of entries) {
     if (wantTranscript && entry.hasTranscript) {
-      registerFile(entry.paths.transcriptPath, entry.canonicalId);
-      if (entry.paths.transcriptFullPath && fs8.existsSync(entry.paths.transcriptFullPath)) {
+      let fullCoversCompact = false;
+      if (entry.paths.transcriptFullPath) {
+        try {
+          const fullSize = fs8.statSync(entry.paths.transcriptFullPath).size;
+          const compactSize = fs8.statSync(entry.paths.transcriptPath).size;
+          fullCoversCompact = fullSize > 0 && fullSize >= compactSize;
+        } catch {
+          fullCoversCompact = false;
+        }
+      }
+      if (fullCoversCompact) {
         registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
+      } else {
+        registerFile(entry.paths.transcriptPath, entry.canonicalId);
+        if (entry.paths.transcriptFullPath && fs8.existsSync(entry.paths.transcriptFullPath)) {
+          registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
+        }
       }
     }
     if (wantArtifacts) {
@@ -4300,14 +4467,14 @@ function searchSessionsResult(opts = {}) {
   const hasJsonSpecial = terms.some((t) => JSON_ESCAPED_CHAR_RE.test(t));
   const uncachedEntries = eligible.filter((s) => !isSessionDocCached(s));
   let toScan = eligible;
-  if (!targetSessionRef && !regex && uncachedEntries.length > 0 && !hasJsonSpecial) {
+  if (!targetSessionRef && uncachedEntries.length > 0 && !hasJsonSpecial) {
     let remainingUncached = uncachedEntries;
-    const seedList = rankSeedTerms(terms).slice(0, 3);
+    const seedList = regex ? [terms[0]] : rankSeedTerms(terms).slice(0, 3);
     let rgFailed = false;
     const checkArtifactNames = safeScope === "all" || safeScope === "artifacts";
     for (const seedTerm of seedList) {
       if (remainingUncached.length === 0) break;
-      const rgMatchedIds = findMatchingSessionsWithRg(remainingUncached, seedTerm, false, safeScope);
+      const rgMatchedIds = findMatchingSessionsWithRg(remainingUncached, seedTerm, Boolean(regex), safeScope);
       if (!(rgMatchedIds instanceof Set)) {
         rgFailed = true;
         break;
@@ -4315,12 +4482,12 @@ function searchSessionsResult(opts = {}) {
       remainingUncached = remainingUncached.filter((s) => {
         if (rgMatchedIds.has(s.canonicalId)) return true;
         if (safeScope === "all") {
-          const lowTitle = `${s.title} ${s.preview}`.trim().toLowerCase();
-          if (lowTitle.includes(seedTerm)) return true;
+          const titlePreview = `${s.title} ${s.preview}`.trim();
+          if (regex ? regex.test(titlePreview) : titlePreview.toLowerCase().includes(seedTerm)) return true;
         }
         if (checkArtifactNames) {
           const arts = listSessionArtifactFiles(s.paths.brainDir, { includeMeta: false });
-          if (arts.some((a) => a.name.toLowerCase().includes(seedTerm))) return true;
+          if (arts.some((a) => regex ? regex.test(a.name) : a.name.toLowerCase().includes(seedTerm))) return true;
         }
         return false;
       });
@@ -4629,6 +4796,21 @@ var TOOL_DEFINITIONS = [
         label: { type: "string" }
       },
       required: ["scopeKey", "label"]
+    }
+  },
+  {
+    name: "dashboard_read_session",
+    description: "App-only: inspect a single session's digest, artifacts, turns, or swarm messages without spending model tokens.",
+    annotations: { title: "Dashboard Read Session", ...READ_ONLY_LOCAL },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        mode: { type: "string", enum: ["digest", "turns", "artifacts", "swarm"], default: "digest" },
+        maxChars: { type: "integer", minimum: 200, maximum: 8200, default: 8200 }
+      },
+      required: ["sessionId"]
     }
   }
 ];
@@ -4994,6 +5176,33 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
         text: msg,
         isError: false,
         structuredContent: { ok: true, message: msg, state }
+      };
+    }
+    case "dashboard_read_session": {
+      const t0 = performance.now();
+      const sessionId = asString(args.sessionId).trim();
+      const mode = asString(args.mode) || "digest";
+      const res = readSessionResult({
+        dataDir,
+        sessionId,
+        mode,
+        maxChars: asOptionalNumber(args.maxChars) ?? 8200
+      });
+      const durationMs = Math.round((performance.now() - t0) * 10) / 10;
+      const bytes = Buffer.byteLength(res.text, "utf8");
+      const estTokens = estimateTokens(bytes);
+      return {
+        text: res.text,
+        isError: res.isError,
+        structuredContent: {
+          sessionId,
+          mode,
+          text: res.text,
+          isError: res.isError,
+          durationMs,
+          bytes,
+          estTokens
+        }
       };
     }
     default:

@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { detectSecretPattern } from "../src/board.js";
 import { DASHBOARD_MIME_TYPE, DASHBOARD_RESOURCE_URI, computeCommonWorkspaceParentLabel, loadScopeLabels } from "../src/dashboard.js";
+import { searchSessionsResult } from "../src/search.js";
 import {
   clearTelemetryEvents,
   estimateTokens,
@@ -13,6 +15,8 @@ import {
   summarizeTelemetry,
 } from "../src/telemetry.js";
 import { executeToolResult } from "../src/tools.js";
+import { clearTraceCaches, extractSessionTraceDoc } from "../src/trace.js";
+import type { SessionEntry } from "../src/types.js";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mem-dash-test-"));
@@ -355,5 +359,196 @@ test("multi-folder projects auto-label from common parent and dashboard_rename_s
     assert.equal(resetState.boards.find((b) => b.scopeKey === scopeKey)?.label, "crossplane-project");
 
     // Ensure rename tool did NOT pollute telemetry
+    assert.equal(readTelemetryEvents(boardsHome, 50).length, 0);
+  }));
+
+test("secret-pattern guard blocks credentials without echoing them", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    fs.mkdirSync(path.join(dataDir, "brain"), { recursive: true });
+
+    const ghToken = "ghp_" + "A".repeat(36);
+    const awsKey = "AKIA" + "0123456789ABCDEF";
+    const pemKey = "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----";
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+
+    assert.equal(detectSecretPattern(ghToken), "GitHub token");
+    assert.equal(detectSecretPattern(awsKey), "AWS access key");
+    assert.equal(detectSecretPattern(pemKey), "PEM private key");
+    assert.equal(detectSecretPattern(jwt), "JWT");
+    assert.equal(detectSecretPattern("Normal architectural decision: use WAL mode."), null);
+
+    const res = executeToolResult(
+      "dashboard_save_entry",
+      { scopeKey: "global", key: "oops", body: `token=${ghToken}` },
+      { dataDir, boardsHome },
+    );
+    assert.equal(res.isError, true);
+    assert.ok(res.text.includes("GitHub token"), res.text);
+    assert.ok(!res.text.includes(ghToken), "error must never echo the secret");
+
+    const okRes = executeToolResult(
+      "dashboard_save_entry",
+      { scopeKey: "global", key: "safe-note", body: "Always run npm test before push." },
+      { dataDir, boardsHome },
+    );
+    assert.equal(okRes.isError, false);
+  }));
+
+test("persistent trace-cache.db serves cached trace docs after memory cache clear", () =>
+  withTempDir(async (tmpDir) => {
+    const prevHome = process.env.AGY_RECALL_HOME;
+    const prevTraceCache = process.env.AGY_RECALL_TRACE_CACHE;
+    process.env.AGY_RECALL_HOME = tmpDir;
+    delete process.env.AGY_RECALL_TRACE_CACHE;
+    try {
+      let hasSqlite = false;
+      try {
+        const mod = await import("node:sqlite");
+        hasSqlite = typeof mod.DatabaseSync === "function";
+      } catch {
+        hasSqlite = false;
+      }
+      if (!hasSqlite) return;
+
+      const brainDir = path.join(tmpDir, "brain", "22222222-2222-2222-2222-222222222222");
+      const logsDir = path.join(brainDir, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      const transcriptPath = path.join(logsDir, "transcript.jsonl");
+      const lines = [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: new Date().toISOString(),
+          content: "<USER_REQUEST>Run build</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: new Date().toISOString(),
+          content: "Editing file",
+          tool_calls: [{ name: "edit_file", arguments: { Path: "/repo/src/app.ts" } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "GENERIC",
+          created_at: new Date().toISOString(),
+          content: "Made 1 replacement in /repo/src/app.ts starting at line 1.",
+        }),
+      ];
+      fs.writeFileSync(transcriptPath, `${lines.join("\n")}\n`, "utf8");
+
+      const entry: SessionEntry = {
+        client: "app",
+        dataDir: tmpDir,
+        canonicalId: "app:22222222-2222-2222-2222-222222222222",
+        sessionId: "22222222-2222-2222-2222-222222222222",
+        shortId: "22222222",
+        title: "Trace Test",
+        preview: "",
+        stepCount: 3,
+        updatedMs: Date.now(),
+        workspaces: ["/repo"],
+        status: "IDLE",
+        projectId: "proj-1",
+        notFullyIdle: false,
+        scopeKey: { kind: "project", projectId: "proj-1" },
+        isChild: false,
+        parentConversationId: "",
+        hasTranscript: true,
+        hasSwarm: false,
+        paths: {
+          brainDir,
+          systemDir: path.join(brainDir, ".system_generated"),
+          transcriptPath,
+          transcriptFullPath: path.join(logsDir, "transcript_full.jsonl"),
+          swarmDir: path.join(brainDir, ".system_generated", "swarm"),
+          swarmMembersPath: path.join(brainDir, ".system_generated", "swarm", "members.json"),
+          swarmBoardPath: path.join(brainDir, ".system_generated", "swarm", "board.jsonl"),
+          swarmPlanPath: path.join(brainDir, ".system_generated", "swarm", "plan.json"),
+          subagentsDir: path.join(brainDir, ".system_generated", "subagents"),
+        },
+      };
+
+      const first = extractSessionTraceDoc(entry);
+      assert.equal(first.fileEvents.length, 1);
+      assert.ok(fs.existsSync(path.join(tmpDir, "trace-cache.db")));
+
+      clearTraceCaches();
+      const second = extractSessionTraceDoc(entry);
+      assert.equal(second.fileEvents.length, 1);
+      assert.equal(second.fileEvents[0]?.resolvedPath, "/repo/src/app.ts");
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_RECALL_HOME;
+      else process.env.AGY_RECALL_HOME = prevHome;
+      if (prevTraceCache === undefined) delete process.env.AGY_RECALL_TRACE_CACHE;
+      else process.env.AGY_RECALL_TRACE_CACHE = prevTraceCache;
+    }
+  }));
+
+test("regex search, unscoped IDE bucket, and dashboard_read_session work without polluting telemetry", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    const sid = "33333333-3333-3333-3333-333333333333";
+    const brainDir = path.join(dataDir, "brain", sid);
+    const logsDir = path.join(brainDir, ".system_generated", "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: new Date().toISOString(),
+        content: "<USER_REQUEST>Investigate error_code_4291</USER_REQUEST>",
+      })}\n${JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: new Date().toISOString(),
+        content: "Resolved rate-limit retry logic.",
+      })}\n`,
+      "utf8",
+    );
+
+    // Regex search works across uncached session
+    const reRes = searchSessionsResult({
+      dataDir,
+      query: "error_code_\\d{4}",
+      regex: true,
+      allScopes: true,
+    });
+    assert.equal(reRes.isError, false);
+    assert.ok(reRes.text.includes("33333333"), reRes.text);
+
+    // Unscoped session appears under Unscoped / Legacy IDE with recentSessions
+    const dash = executeToolResult("dashboard_get_state", {}, { dataDir, boardsHome });
+    const projects = (dash.structuredContent as {
+      archive: {
+        projects: Array<{
+          scopeKey: string;
+          label: string;
+          sessionCount: number;
+          recentSessions: Array<{ sessionId: string }>;
+        }>;
+      };
+    }).archive.projects;
+    const unscoped = projects.find((p) => p.scopeKey === "unresolved");
+    assert.ok(unscoped, "unresolved sessions must appear in archive.projects");
+    assert.equal(unscoped.label, "Unscoped / Legacy IDE");
+    assert.equal(unscoped.sessionCount, 1);
+    assert.equal(unscoped.recentSessions[0]?.sessionId, sid);
+
+    // Zero-token inspector tool returns digest without logging telemetry
+    const inspect = executeToolResult(
+      "dashboard_read_session",
+      { sessionId: sid, mode: "digest" },
+      { dataDir, boardsHome },
+    );
+    assert.equal(inspect.isError, false);
+    const sc = inspect.structuredContent as { text: string; durationMs: number; estTokens: number };
+    assert.ok(sc.text.includes("error_code_4291"), sc.text);
+    assert.ok(typeof sc.durationMs === "number");
+    assert.ok(sc.estTokens > 0);
     assert.equal(readTelemetryEvents(boardsHome, 50).length, 0);
   }));

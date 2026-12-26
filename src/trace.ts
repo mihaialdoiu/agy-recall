@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getNodeSqliteCtor, resolveBoardsHome } from "./scope.js";
 import {
   cleanUserRequestText,
   formatRelativeTime,
@@ -27,7 +28,100 @@ import type {
 } from "./types.js";
 
 const MAX_TRACE_CACHE = 48;
+const MAX_PERSISTENT_TRACE_ROWS = 500;
 const IS_WIN = process.platform === "win32";
+
+interface TraceDbStmt {
+  all?: () => Array<Record<string, unknown>>;
+  get?: (...args: unknown[]) => Record<string, unknown> | undefined;
+  run?: (...args: unknown[]) => unknown;
+}
+
+interface TraceDbConn {
+  exec?: (sql: string) => void;
+  prepare: (sql: string) => TraceDbStmt;
+  close: () => void;
+}
+
+function openPersistentTraceCache(): TraceDbConn | null {
+  if (process.env.AGY_RECALL_TRACE_CACHE === "0") return null;
+  const DatabaseSync = getNodeSqliteCtor();
+  if (!DatabaseSync) return null;
+  try {
+    const dbPath = path.join(resolveBoardsHome(), "trace-cache.db");
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(dbPath, { timeout: 1000 }) as unknown as TraceDbConn;
+    if (typeof db.exec === "function") {
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS trace_cache (file_path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL, doc_json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+      );
+    }
+    return db;
+  } catch {
+    return null;
+  }
+}
+
+function readPersistentTraceCache(filePath: string, size: number, mtimeMs: number): SessionTraceDoc | null {
+  const db = openPersistentTraceCache();
+  if (!db) return null;
+  try {
+    const stmt = db.prepare("SELECT doc_json FROM trace_cache WHERE file_path = ? AND size = ? AND mtime_ms = ? LIMIT 1");
+    const row = typeof stmt.get === "function" ? stmt.get(filePath, size, mtimeMs) : undefined;
+    const raw = row?.doc_json;
+    if (typeof raw !== "string" || !raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SessionTraceDoc>;
+    if (!Array.isArray(parsed.fileEvents) || !Array.isArray(parsed.errorEvents) || !Array.isArray(parsed.passEvents)) {
+      return null;
+    }
+    return {
+      fileEvents: parsed.fileEvents,
+      errorEvents: parsed.errorEvents,
+      passEvents: parsed.passEvents,
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+function writePersistentTraceCache(filePath: string, size: number, mtimeMs: number, doc: SessionTraceDoc): void {
+  const db = openPersistentTraceCache();
+  if (!db) return;
+  try {
+    const now = Date.now();
+    const upsert = db.prepare(
+      "INSERT INTO trace_cache (file_path, size, mtime_ms, doc_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(file_path) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms, doc_json = excluded.doc_json, updated_at = excluded.updated_at",
+    );
+    if (typeof upsert.run === "function") {
+      upsert.run(filePath, size, mtimeMs, JSON.stringify(doc), now);
+    }
+    const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM trace_cache");
+    const cnt = Number((typeof countRow.get === "function" ? countRow.get()?.cnt : 0) ?? 0);
+    if (cnt > MAX_PERSISTENT_TRACE_ROWS) {
+      const prune = db.prepare(
+        "DELETE FROM trace_cache WHERE file_path IN (SELECT file_path FROM trace_cache ORDER BY updated_at ASC LIMIT ?)",
+      );
+      if (typeof prune.run === "function") {
+        prune.run(cnt - MAX_PERSISTENT_TRACE_ROWS);
+      }
+    }
+  } catch {
+    // Ignore cache write errors
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
 
 const SINGLE_WRITE_TOOLS = new Set([
   "edit_file",
@@ -272,6 +366,24 @@ export function extractSessionTraceDoc(entry: SessionEntry, budget?: ScanBudget)
   if (canReuseExact && cached.eof) {
     return cached.state.doc;
   }
+  if (!cached) {
+    const diskDoc = readPersistentTraceCache(filePath, st.size, st.mtimeMs);
+    if (diskDoc) {
+      lruPutTrace(filePath, {
+        offset: st.size,
+        eof: true,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        state: {
+          doc: diskDoc,
+          lastUser: "",
+          lastAssistant: "",
+          pendingBatch: [],
+        },
+      });
+      return diskDoc;
+    }
+  }
   if (canReuseExact && !cached.eof) {
     state = cached.state;
     startOffset = cached.offset;
@@ -426,6 +538,9 @@ export function extractSessionTraceDoc(entry: SessionEntry, budget?: ScanBudget)
       size: res.size,
       state,
     });
+    if (res.eof) {
+      writePersistentTraceCache(filePath, res.size, res.mtimeMs, state.doc);
+    }
   }
   return state.doc;
 }

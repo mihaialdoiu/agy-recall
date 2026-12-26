@@ -147,9 +147,23 @@ function collectEligibleRgFiles(
 
   for (const entry of entries) {
     if (wantTranscript && entry.hasTranscript) {
-      registerFile(entry.paths.transcriptPath, entry.canonicalId);
-      if (entry.paths.transcriptFullPath && fs.existsSync(entry.paths.transcriptFullPath)) {
+      let fullCoversCompact = false;
+      if (entry.paths.transcriptFullPath) {
+        try {
+          const fullSize = fs.statSync(entry.paths.transcriptFullPath).size;
+          const compactSize = fs.statSync(entry.paths.transcriptPath).size;
+          fullCoversCompact = fullSize > 0 && fullSize >= compactSize;
+        } catch {
+          fullCoversCompact = false;
+        }
+      }
+      if (fullCoversCompact) {
         registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
+      } else {
+        registerFile(entry.paths.transcriptPath, entry.canonicalId);
+        if (entry.paths.transcriptFullPath && fs.existsSync(entry.paths.transcriptFullPath)) {
+          registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
+        }
       }
     }
     if (wantArtifacts) {
@@ -672,15 +686,15 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
   const uncachedEntries = eligible.filter((s) => !isSessionDocCached(s));
 
   let toScan = eligible;
-  if (!targetSessionRef && !regex && uncachedEntries.length > 0 && !hasJsonSpecial) {
+  if (!targetSessionRef && uncachedEntries.length > 0 && !hasJsonSpecial) {
     let remainingUncached = uncachedEntries;
-    const seedList = rankSeedTerms(terms).slice(0, 3);
+    const seedList = regex ? [terms[0]!] : rankSeedTerms(terms).slice(0, 3);
     let rgFailed = false;
     const checkArtifactNames = safeScope === "all" || safeScope === "artifacts";
 
     for (const seedTerm of seedList) {
       if (remainingUncached.length === 0) break;
-      const rgMatchedIds = findMatchingSessionsWithRg(remainingUncached, seedTerm, false, safeScope);
+      const rgMatchedIds = findMatchingSessionsWithRg(remainingUncached, seedTerm, Boolean(regex), safeScope);
       if (!(rgMatchedIds instanceof Set)) {
         rgFailed = true;
         break;
@@ -688,12 +702,12 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
       remainingUncached = remainingUncached.filter((s) => {
         if (rgMatchedIds.has(s.canonicalId)) return true;
         if (safeScope === "all") {
-          const lowTitle = `${s.title} ${s.preview}`.trim().toLowerCase();
-          if (lowTitle.includes(seedTerm)) return true;
+          const titlePreview = `${s.title} ${s.preview}`.trim();
+          if (regex ? regex.test(titlePreview) : titlePreview.toLowerCase().includes(seedTerm)) return true;
         }
         if (checkArtifactNames) {
           const arts = listSessionArtifactFiles(s.paths.brainDir, { includeMeta: false });
-          if (arts.some((a) => a.name.toLowerCase().includes(seedTerm))) return true;
+          if (arts.some((a) => (regex ? regex.test(a.name) : a.name.toLowerCase().includes(seedTerm)))) return true;
         }
         return false;
       });

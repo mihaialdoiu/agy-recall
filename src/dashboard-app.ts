@@ -37,6 +37,15 @@ interface BoardSummaryView {
   entries: BoardEntryView[];
 }
 
+interface SessionPreviewView {
+  sessionId: string;
+  shortId: string;
+  title: string;
+  updatedMs: number;
+  client: string;
+  stepCount: number;
+}
+
 interface ProjectArchiveView {
   label: string;
   scopeKey: string;
@@ -44,6 +53,17 @@ interface ProjectArchiveView {
   latestUpdatedMs: number;
   workspaces?: string[];
   hasCustomLabel?: boolean;
+  recentSessions?: SessionPreviewView[];
+}
+
+interface SessionInspectResult {
+  sessionId: string;
+  mode: string;
+  text: string;
+  isError: boolean;
+  durationMs: number;
+  bytes: number;
+  estTokens: number;
 }
 
 interface LatencyStatsView {
@@ -154,6 +174,7 @@ let currentConversationId = "";
 let deleteTarget: { scopeKey: string; key: string; expectedRevision: string } | null = null;
 let editingEntry: { scopeKey: string; key: string; expectedRevision: string } | null = null;
 let renameTarget: ProjectArchiveView | null = null;
+let inspectSelectedSessionId = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -237,6 +258,12 @@ function buildAppShell(): {
   renameLabelInput: HTMLInputElement;
   renameResetBtn: HTMLButtonElement;
   renameFormError: HTMLElement;
+  inspectorDialog: HTMLDialogElement;
+  inspectorTitle: HTMLElement;
+  inspectorMeta: HTMLElement;
+  inspectorSessionList: HTMLElement;
+  inspectorModeSelect: HTMLSelectElement;
+  inspectorOutputBox: HTMLElement;
 } {
   const root = el("div", { class: "app" });
 
@@ -555,6 +582,49 @@ function buildAppShell(): {
   root.appendChild(deleteDialog);
   root.appendChild(clearDialog);
   root.appendChild(renameDialog);
+
+  // Native modal: zero-token Session Inspector
+  const inspectorTitle = el("h1", { id: "inspector-dialog-title", class: "dialog-title" }, ["Session Inspector"]);
+  const inspectorMeta = el("div", { class: "card-meta" }, []);
+  const inspectorModeSelect = el("select", { class: "select", "aria-label": "Inspect mode" }, [
+    el("option", { value: "digest" }, ["digest"]),
+    el("option", { value: "artifacts" }, ["artifacts"]),
+    el("option", { value: "turns" }, ["turns"]),
+    el("option", { value: "swarm" }, ["swarm"]),
+  ]);
+  const inspectorSessionList = el("div", { class: "pill-row" }, []);
+  const inspectorOutputBox = el("div", { class: "panel-inner" }, []);
+  const inspectorCloseBtn = el("button", { type: "button", class: "btn", autofocus: true }, ["Close"]);
+
+  const inspectorBody = el("div", { class: "dialog-body" }, [
+    el("div", { class: "card-header" }, [
+      el("div", {}, [inspectorTitle, inspectorMeta]),
+      el("div", { class: "header-actions" }, [inspectorModeSelect, inspectorCloseBtn]),
+    ]),
+    inspectorSessionList,
+    inspectorOutputBox,
+  ]);
+  const inspectorDialog = el("dialog", {
+    id: "inspector-dialog",
+    "aria-labelledby": "inspector-dialog-title",
+    style: "max-width:min(760px,calc(100vw - 24px));",
+  }, [inspectorBody]);
+
+  inspectorCloseBtn.addEventListener("click", () => {
+    inspectorDialog.returnValue = "close";
+    inspectorDialog.close();
+  });
+  inspectorDialog.addEventListener("close", () => {
+    inspectorDialog.returnValue = "";
+    inspectSelectedSessionId = "";
+  });
+  inspectorModeSelect.addEventListener("change", () => {
+    if (inspectSelectedSessionId) {
+      void loadInspectedSession(inspectSelectedSessionId);
+    }
+  });
+
+  root.appendChild(inspectorDialog);
   document.body.replaceChildren(root);
 
   return {
@@ -578,6 +648,12 @@ function buildAppShell(): {
     renameLabelInput,
     renameResetBtn,
     renameFormError,
+    inspectorDialog,
+    inspectorTitle,
+    inspectorMeta,
+    inspectorSessionList,
+    inspectorModeSelect,
+    inspectorOutputBox,
   };
 }
 
@@ -600,6 +676,70 @@ function selectTab(id: TabId, moveFocus: boolean): void {
   }
 }
 
+async function loadInspectedSession(sessionId: string): Promise<void> {
+  inspectSelectedSessionId = sessionId;
+  ui.inspectorOutputBox.replaceChildren(
+    el("div", { class: "empty-state" }, [`Loading ${ui.inspectorModeSelect.value} for ${sessionId.slice(0, 8)}...`]),
+  );
+  for (const btn of ui.inspectorSessionList.querySelectorAll("button")) {
+    btn.setAttribute("aria-pressed", btn.getAttribute("data-session-id") === sessionId ? "true" : "false");
+  }
+  try {
+    const res = await app.callServerTool({
+      name: "dashboard_read_session",
+      arguments: {
+        sessionId,
+        mode: ui.inspectorModeSelect.value,
+        maxChars: 8200,
+      },
+    });
+    const sc = res.structuredContent as SessionInspectResult | undefined;
+    if (!sc) {
+      ui.inspectorOutputBox.replaceChildren(el("div", { class: "status-banner is-err" }, ["No session output returned."]));
+      return;
+    }
+    ui.inspectorOutputBox.replaceChildren(
+      el("div", { class: "pill-row" }, [
+        el("span", { class: `badge ${sc.isError ? "badge-err" : "badge-ok"}` }, [sc.isError ? "error" : "0 model tokens"]),
+        el("span", { class: "pill" }, [`${sc.durationMs} ms`]),
+        el("span", { class: "pill" }, [`${fmtBytes(sc.bytes)} (~${fmtNum(sc.estTokens)} tok if sent to model)`]),
+      ]),
+      el("pre", { class: "search-output" }, [sc.text]),
+    );
+  } catch (err) {
+    ui.inspectorOutputBox.replaceChildren(
+      el("div", { class: "status-banner is-err" }, [err instanceof Error ? err.message : String(err)]),
+    );
+  }
+}
+
+function openInspectorModal(project: ProjectArchiveView): void {
+  const sessions = project.recentSessions || [];
+  ui.inspectorTitle.textContent = `Inspect: ${project.label}`;
+  ui.inspectorMeta.textContent = `${project.sessionCount} session(s) · showing ${sessions.length} most recent · 0 model tokens`;
+  ui.inspectorModeSelect.value = "digest";
+  ui.inspectorSessionList.replaceChildren();
+  ui.inspectorOutputBox.replaceChildren();
+
+  if (sessions.length === 0) {
+    ui.inspectorOutputBox.appendChild(el("div", { class: "empty-state" }, ["No recent sessions available."]));
+  } else {
+    for (const s of sessions) {
+      const btn = el("button", {
+        type: "button",
+        class: "pill pill-btn",
+        "data-session-id": s.sessionId,
+        "aria-pressed": "false",
+        title: `${s.sessionId} · ${s.client} · ${s.stepCount} steps`,
+      }, [`${s.shortId}: ${s.title.slice(0, 28)} (${fmtRelative(s.updatedMs)})`]);
+      btn.addEventListener("click", () => void loadInspectedSession(s.sessionId));
+      ui.inspectorSessionList.appendChild(btn);
+    }
+    void loadInspectedSession(sessions[0]!.sessionId);
+  }
+  ui.inspectorDialog.showModal();
+}
+
 function getScopeOptions(): Array<{ value: string; label: string }> {
   if (!state) return [{ value: "global", label: "Global" }];
   const map = new Map<string, string>();
@@ -610,7 +750,7 @@ function getScopeOptions(): Array<{ value: string; label: string }> {
     }
   }
   for (const p of state.archive.projects) {
-    if (!map.has(p.scopeKey)) {
+    if (p.scopeKey !== "unresolved" && !map.has(p.scopeKey)) {
       map.set(p.scopeKey, `${p.label} (${p.scopeKey.slice(0, 18)})`);
     }
   }
@@ -891,13 +1031,17 @@ function renderMemoryEntriesInto(container: HTMLElement): void {
           ? ` · from ${entry.source.conversationId.slice(0, 8)}${entry.source.step !== undefined ? `#${entry.source.step}` : ""}`
           : "";
 
+        const isStale = Date.now() - entry.updatedAt > 30 * 24 * 3600 * 1000;
         list.appendChild(
           el("article", { class: "entry-card" }, [
             el("div", { class: "entry-head" }, [
               el("div", { class: "entry-title-group" }, [
-                el("div", { class: "entry-key" }, [
-                  entry.key,
-                  entry.title && entry.title !== entry.key ? ` — ${entry.title}` : "",
+                el("div", { class: "entry-key", style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" }, [
+                  el("span", {}, [
+                    entry.key,
+                    entry.title && entry.title !== entry.key ? ` — ${entry.title}` : "",
+                  ]),
+                  isStale ? el("span", { class: "badge badge-warn", title: "Untouched for over 30 days" }, ["stale"]) : null,
                 ]),
                 el("div", { class: "entry-meta" }, [
                   `rev=${entry.revision} · ${fmtRelative(entry.updatedAt)} · ${fmtBytes(entry.bytes)} (~${fmtNum(entry.estTokens)} tok)${srcText}`,
@@ -1099,6 +1243,7 @@ function renderArchivePanel(): HTMLElement {
     el("option", { value: "all" }, ["All projects"]),
   ]);
   for (const p of state.archive.projects) {
+    if (p.scopeKey === "unresolved") continue;
     scopeSelect.appendChild(el("option", { value: p.scopeKey }, [`${p.label} (${p.sessionCount})`]));
   }
   const runBtn = el("button", { type: "submit", class: "btn btn-primary" }, ["Run Search"]);
@@ -1190,16 +1335,23 @@ function renderArchivePanel(): HTMLElement {
   );
   const projBody = el("tbody");
   for (const p of state.archive.projects) {
-    const renameBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Rename"]);
-    renameBtn.addEventListener("click", () => {
-      renameTarget = p;
-      ui.renameFormError.hidden = true;
-      const folderInfo = p.workspaces && p.workspaces.length > 0 ? ` · folders: ${p.workspaces.join(", ")}` : "";
-      ui.renameDialogMeta.textContent = `${p.scopeKey}${folderInfo}`;
-      ui.renameLabelInput.value = p.label;
-      ui.renameResetBtn.disabled = !p.hasCustomLabel;
-      ui.renameDialog.showModal();
-    });
+    const inspectBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Inspect"]);
+    inspectBtn.addEventListener("click", () => openInspectorModal(p));
+
+    const actions: Array<Node | string> = [inspectBtn];
+    if (p.scopeKey !== "unresolved") {
+      const renameBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Rename"]);
+      renameBtn.addEventListener("click", () => {
+        renameTarget = p;
+        ui.renameFormError.hidden = true;
+        const folderInfo = p.workspaces && p.workspaces.length > 0 ? ` · folders: ${p.workspaces.join(", ")}` : "";
+        ui.renameDialogMeta.textContent = `${p.scopeKey}${folderInfo}`;
+        ui.renameLabelInput.value = p.label;
+        ui.renameResetBtn.disabled = !p.hasCustomLabel;
+        ui.renameDialog.showModal();
+      });
+      actions.push(renameBtn);
+    }
 
     const headerChildren: Array<Node | string> = [
       el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" }, [
@@ -1221,7 +1373,7 @@ function renderArchivePanel(): HTMLElement {
         el("td", { class: "num" }, [fmtNum(p.sessionCount)]),
         el("td", {}, [fmtRelative(p.latestUpdatedMs)]),
         el("td", { class: "mono truncate", title: p.scopeKey }, [p.scopeKey]),
-        el("td", {}, [renameBtn]),
+        el("td", {}, [el("div", { class: "entry-actions" }, actions)]),
       ]),
     );
   }
