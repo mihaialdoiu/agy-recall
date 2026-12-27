@@ -241,7 +241,7 @@ function runDoctor(targetDir) {
       const toolCount = lines[1]?.result?.tools?.length;
       const hasDashboardRes = Array.isArray(lines[2]?.result?.resources)
         && lines[2].result.resources.some((r) => r?.uri === "ui://agy-recall/dashboard.html");
-      mcpOk = Boolean(ver && toolCount === 13 && hasDashboardRes);
+      mcpOk = Boolean(ver && toolCount === 14 && hasDashboardRes);
       mcpDetail = `server v${ver}, ${toolCount} tools, dashboard resource=${hasDashboardRes ? "ok" : "missing"}`;
     } catch (err) {
       mcpDetail = `invalid JSON-RPC response: ${err instanceof Error ? err.message : String(err)}`;

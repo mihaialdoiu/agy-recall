@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { boardPostResult, boardReadResult, pruneExpiredBoardEntries } from "./board.js";
 import { collectDashboardState, DASHBOARD_RESOURCE_URI, saveScopeLabel } from "./dashboard.js";
+import { dismissPlaybookCandidate } from "./playbooks.js";
 import { formatScopeKey, parseExplicitScopeKey } from "./scope.js";
 import { searchSessionsResult } from "./search.js";
 import { readSessionResult, resolveConversationContext } from "./store.js";
@@ -297,6 +298,25 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {},
+    },
+  },
+  {
+    name: "dashboard_dismiss_playbook",
+    description: "App-only: dismiss a mined playbook candidate so it does not reappear in Suggestions.",
+    annotations: {
+      title: "Dashboard Dismiss Playbook",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        candidateId: { type: "string", minLength: 1 },
+      },
+      required: ["candidateId"],
     },
   },
 ];
@@ -770,6 +790,26 @@ export function executeToolResult(
         text: msg,
         isError: false,
         structuredContent: { ok: true, prunedCount: pruned.prunedCount, message: msg, state },
+      };
+    }
+    case "dashboard_dismiss_playbook": {
+      const candidateId = asString(args.candidateId).trim();
+      if (!candidateId) {
+        const msg = "Error: candidateId is required.";
+        const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        return {
+          text: msg,
+          isError: true,
+          structuredContent: { ok: false, message: msg, state },
+        };
+      }
+      dismissPlaybookCandidate(candidateId, boardsHome);
+      const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+      const msg = `Dismissed playbook candidate "${candidateId}".`;
+      return {
+        text: msg,
+        isError: false,
+        structuredContent: { ok: true, message: msg, state },
       };
     }
     default:

@@ -103,6 +103,24 @@ interface SavingsBreakdownView {
   blackboardHitTokens: number;
 }
 
+interface PlaybookCandidateView {
+  id: string;
+  suggestedKey: string;
+  suggestedTitle: string;
+  trigger: string;
+  errorSnippet: string;
+  invocation: string;
+  editedFiles: string[];
+  suggestedBody: string;
+  scopeKey: string;
+  scopeLabel: string;
+  occurrences: number;
+  sessionId: string;
+  shortId: string;
+  stepIndex: number;
+  updatedMs: number;
+}
+
 interface DashboardStateView {
   generatedAt: string;
   boardsHome: string;
@@ -111,6 +129,11 @@ interface DashboardStateView {
   totalEntries: number;
   totalExpiredEntries?: number;
   boards: BoardSummaryView[];
+  playbooks?: {
+    saved: BoardEntryView[];
+    candidates: PlaybookCandidateView[];
+    dismissedCount: number;
+  };
   archive: {
     totalSessions: number;
     clientCounts: Record<string, number>;
@@ -175,11 +198,12 @@ interface SearchPlaygroundResult {
   estTokens: number;
 }
 
-type TabId = "overview" | "memory" | "telemetry" | "archive";
+type TabId = "overview" | "memory" | "playbooks" | "telemetry" | "archive";
 
 const TAB_DEFS: Array<{ id: TabId; label: string }> = [
   { id: "overview", label: "Overview & Costs" },
   { id: "memory", label: "Shared Memory" },
+  { id: "playbooks", label: "Playbooks" },
   { id: "telemetry", label: "Latency & Audit" },
   { id: "archive", label: "Archive & Search" },
 ];
@@ -903,7 +927,10 @@ function getScopeOptions(): Array<{ value: string; label: string }> {
   return [...map.entries()].map(([value, label]) => ({ value, label }));
 }
 
-function openEntryModal(entry: BoardEntryView | null): void {
+function openEntryModal(
+  entry: BoardEntryView | null,
+  prefill?: { scopeKey?: string; key?: string; title?: string; body?: string },
+): void {
   ui.entryScopeSelect.replaceChildren();
   for (const opt of getScopeOptions()) {
     ui.entryScopeSelect.appendChild(el("option", { value: opt.value }, [opt.label]));
@@ -930,21 +957,25 @@ function openEntryModal(entry: BoardEntryView | null): void {
     ui.entryBodyInput.value = entry.body;
   } else {
     editingEntry = null;
-    ui.entryDialogTitle.textContent = "New Memory Entry";
+    ui.entryDialogTitle.textContent = prefill?.key?.startsWith("playbook-")
+      ? "Save Playbook"
+      : "New Memory Entry";
     ui.entryScopeSelect.disabled = false;
-    if (selectedScopeFilter !== "all" && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(selectedScopeFilter)}"]`)) {
+    if (prefill?.scopeKey && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(prefill.scopeKey)}"]`)) {
+      ui.entryScopeSelect.value = prefill.scopeKey;
+    } else if (selectedScopeFilter !== "all" && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(selectedScopeFilter)}"]`)) {
       ui.entryScopeSelect.value = selectedScopeFilter;
     } else if (state?.currentScope && ui.entryScopeSelect.querySelector(`option[value="${CSS.escape(state.currentScope)}"]`)) {
       ui.entryScopeSelect.value = state.currentScope;
     } else {
       ui.entryScopeSelect.value = "global";
     }
-    ui.entryKeyInput.value = "";
+    ui.entryKeyInput.value = prefill?.key ?? "";
     ui.entryKeyInput.disabled = false;
-    ui.entryTitleInput.value = "";
+    ui.entryTitleInput.value = prefill?.title ?? "";
     ui.entryTtlInput.value = "";
     ui.entryTtlInput.placeholder = "Never (leave blank or 0 to clear)";
-    ui.entryBodyInput.value = "";
+    ui.entryBodyInput.value = prefill?.body ?? "";
   }
   ui.entryDialog.showModal();
 }
@@ -1642,14 +1673,175 @@ function renderArchivePanel(): HTMLElement {
   return wrap;
 }
 
+function renderPlaybooksPanel(): HTMLElement {
+  const wrap = el("div", { class: "panel-inner" });
+  const banner = renderBannerNode();
+  if (banner) wrap.appendChild(banner);
+
+  if (!state) {
+    wrap.appendChild(el("div", { class: "empty-state" }, ["Loading playbooks..."]));
+    return wrap;
+  }
+
+  const pb = state.playbooks ?? { saved: [], candidates: [], dismissedCount: 0 };
+
+  // Suggested Playbooks (mined from Failure -> Edits -> Passing Rerun)
+  const candCard = el("div", { class: "card" }, [
+    el("div", { class: "card-header" }, [
+      el("div", {}, [
+        el("h2", { class: "card-title" }, ["Suggested Playbooks (from past sessions)"]),
+        el("div", { class: "card-meta" }, [
+          `Verified failure → edits → exit-0 rerun patterns${pb.dismissedCount > 0 ? ` · ${pb.dismissedCount} dismissed` : ""}`,
+        ]),
+      ]),
+      el("span", { class: "badge badge-info" }, [`${pb.candidates.length} candidate(s)`]),
+    ]),
+  ]);
+
+  if (pb.candidates.length === 0) {
+    candCard.appendChild(
+      el("div", { class: "empty-state" }, [
+        "No new verified fix candidates found yet. As sessions hit errors and later pass with the same command, suggestions will appear here automatically.",
+      ]),
+    );
+  } else {
+    const list = el("div", { class: "entry-list" });
+    for (const c of pb.candidates) {
+      const saveBtn = el("button", { type: "button", class: "btn btn-sm btn-primary" }, ["Save as Playbook"]);
+      saveBtn.addEventListener("click", () => {
+        openEntryModal(null, {
+          scopeKey: c.scopeKey,
+          key: c.suggestedKey,
+          title: c.suggestedTitle,
+          body: c.suggestedBody,
+        });
+      });
+
+      const dismissBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Dismiss"]);
+      dismissBtn.addEventListener("click", async () => {
+        dismissBtn.disabled = true;
+        try {
+          const res = await app.callServerTool({
+            name: "dashboard_dismiss_playbook",
+            arguments: { candidateId: c.id },
+          });
+          const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
+          if (sc?.state) state = sc.state;
+          setBanner(res.isError || sc?.ok === false ? "err" : "ok", sc?.message || "Candidate dismissed.");
+          renderAll();
+        } catch (err) {
+          setBanner("err", err instanceof Error ? err.message : String(err));
+          dismissBtn.disabled = false;
+          renderAll();
+        }
+      });
+
+      const filesText = c.editedFiles.length > 0 ? c.editedFiles.join(", ") : "(command/config adjustment)";
+      list.appendChild(
+        el("article", { class: "entry-card" }, [
+          el("div", { class: "entry-head" }, [
+            el("div", { class: "entry-title-group" }, [
+              el("div", { class: "entry-key", style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" }, [
+                el("span", {}, [c.suggestedTitle]),
+                el("span", { class: "badge badge-ok" }, [`seen ${c.occurrences}×`]),
+                el("span", { class: "badge badge-muted" }, [c.scopeLabel]),
+              ]),
+              el("div", { class: "entry-meta" }, [
+                `session ${c.shortId} #${c.stepIndex} · ${fmtRelative(c.updatedMs)} · edited: ${filesText}`,
+              ]),
+            ]),
+            el("div", { class: "entry-actions" }, [saveBtn, dismissBtn]),
+          ]),
+          el("pre", { class: "entry-body" }, [
+            `Command: ${c.invocation}\nError:   ${c.errorSnippet}`,
+          ]),
+        ]),
+      );
+    }
+    candCard.appendChild(list);
+  }
+  wrap.appendChild(candCard);
+
+  // Saved Playbooks
+  const newPlaybookBtn = el("button", { type: "button", class: "btn btn-sm btn-primary" }, ["+ New Playbook"]);
+  newPlaybookBtn.addEventListener("click", () => {
+    openEntryModal(null, {
+      scopeKey: state?.currentScope || "global",
+      key: "playbook-",
+      title: "",
+      body: "**Trigger:** \n\n**Verified fix:**\n- \n",
+    });
+  });
+
+  const savedCard = el("div", { class: "card" }, [
+    el("div", { class: "card-header" }, [
+      el("div", {}, [
+        el("h2", { class: "card-title" }, ["Saved Playbooks"]),
+        el("div", { class: "card-meta" }, ["Reusable procedures stored on the Project Blackboard (playbook-* keys)"]),
+      ]),
+      newPlaybookBtn,
+    ]),
+  ]);
+
+  if (pb.saved.length === 0) {
+    savedCard.appendChild(
+      el("div", { class: "empty-state" }, [
+        "No playbooks saved yet. Click 'Save as Playbook' on a candidate above or '+ New Playbook' to create one.",
+      ]),
+    );
+  } else {
+    const list = el("div", { class: "entry-list" });
+    for (const entry of pb.saved) {
+      const editBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Edit"]);
+      const delBtn = el("button", { type: "button", class: "btn btn-sm btn-danger" }, ["Delete"]);
+      editBtn.addEventListener("click", () => openEntryModal(entry));
+      delBtn.addEventListener("click", () => {
+        deleteTarget = {
+          scopeKey: entry.scopeKey,
+          key: entry.key,
+          expectedRevision: entry.revision,
+        };
+        ui.deleteDialogText.textContent = `Remove playbook "${entry.key}" from ${entry.scopeLabel} (rev=${entry.revision})?`;
+        ui.deleteDialog.showModal();
+      });
+
+      list.appendChild(
+        el("article", { class: "entry-card" }, [
+          el("div", { class: "entry-head" }, [
+            el("div", { class: "entry-title-group" }, [
+              el("div", { class: "entry-key", style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" }, [
+                el("span", {}, [entry.title && entry.title !== entry.key ? `${entry.key} — ${entry.title}` : entry.key]),
+                el("span", { class: "badge badge-muted" }, [entry.scopeLabel]),
+              ]),
+              el("div", { class: "entry-meta" }, [
+                `rev=${entry.revision} · ${fmtRelative(entry.updatedAt)} · ${fmtBytes(entry.bytes)} (~${fmtNum(entry.estTokens)} tok)`,
+              ]),
+            ]),
+            el("div", { class: "entry-actions" }, [editBtn, delBtn]),
+          ]),
+          el("pre", { class: "entry-body" }, [entry.body]),
+        ]),
+      );
+    }
+    savedCard.appendChild(list);
+  }
+  wrap.appendChild(savedCard);
+
+  return wrap;
+}
+
 function renderAll(): void {
   ui.refreshBtn.disabled = isBusy;
   if (state) {
     const scopeHint = state.currentScope ? ` · scope: ${state.currentScope}` : "";
     ui.subtitle.textContent = `${state.totalEntries} shared entries · ${state.archive.totalSessions} sessions (${state.archive.coverageLabel || "none"})${scopeHint}`;
+    const candCount = state.playbooks?.candidates.length ?? 0;
+    const pbBtn = ui.tabButtons.get("playbooks");
+    if (pbBtn) pbBtn.textContent = candCount > 0 ? `Playbooks (${candCount})` : "Playbooks";
   }
   ui.tabPanels.get("overview")!.replaceChildren(renderOverviewPanel());
   ui.tabPanels.get("memory")!.replaceChildren(renderMemoryPanel());
+  ui.tabPanels.get("playbooks")!.replaceChildren(renderPlaybooksPanel());
   ui.tabPanels.get("telemetry")!.replaceChildren(renderTelemetryPanel());
   ui.tabPanels.get("archive")!.replaceChildren(renderArchivePanel());
 }
