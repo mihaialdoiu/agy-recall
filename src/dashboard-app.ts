@@ -132,6 +132,7 @@ interface DashboardStateView {
   playbooks?: {
     saved: BoardEntryView[];
     candidates: PlaybookCandidateView[];
+    totalCandidates?: number;
     dismissedCount: number;
   };
   archive: {
@@ -1683,26 +1684,30 @@ function renderPlaybooksPanel(): HTMLElement {
     return wrap;
   }
 
-  const pb = state.playbooks ?? { saved: [], candidates: [], dismissedCount: 0 };
+  const pb = state.playbooks ?? { saved: [], candidates: [], totalCandidates: 0, dismissedCount: 0 };
+  const totalCand = pb.totalCandidates ?? pb.candidates.length;
+  const badgeText =
+    totalCand > pb.candidates.length
+      ? `Showing ${pb.candidates.length} of ${totalCand} candidates`
+      : `${totalCand} candidate(s)`;
 
   // Suggested Playbooks (mined from Failure -> Edits -> Passing Rerun)
   const dismissAllBtn = el("button", {
     type: "button",
     class: "btn btn-sm",
-    disabled: pb.candidates.length === 0,
-  }, ["Dismiss All"]);
+    disabled: totalCand === 0,
+  }, [totalCand > 0 ? `Dismiss All (${totalCand})` : "Dismiss All"]);
   dismissAllBtn.addEventListener("click", async () => {
-    const ids = pb.candidates.map((c) => c.id);
-    if (ids.length === 0) return;
+    if (totalCand === 0) return;
     dismissAllBtn.disabled = true;
     try {
       const res = await app.callServerTool({
         name: "dashboard_dismiss_playbook",
-        arguments: { candidateIds: ids },
+        arguments: { dismissAll: true },
       });
       const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
       if (sc?.state) state = sc.state;
-      setBanner(res.isError || sc?.ok === false ? "err" : "ok", sc?.message || `Dismissed ${ids.length} candidate(s).`);
+      setBanner(res.isError || sc?.ok === false ? "err" : "ok", sc?.message || `Dismissed all ${totalCand} candidate(s).`);
       renderAll();
     } catch (err) {
       setBanner("err", err instanceof Error ? err.message : String(err));
@@ -1720,7 +1725,7 @@ function renderPlaybooksPanel(): HTMLElement {
         ]),
       ]),
       el("div", { class: "header-actions" }, [
-        el("span", { class: "badge badge-info" }, [`${pb.candidates.length} candidate(s)`]),
+        el("span", { class: "badge badge-info" }, [badgeText]),
         dismissAllBtn,
       ]),
     ]),
@@ -1863,7 +1868,7 @@ function renderAll(): void {
   if (state) {
     const scopeHint = state.currentScope ? ` · scope: ${state.currentScope}` : "";
     ui.subtitle.textContent = `${state.totalEntries} shared entries · ${state.archive.totalSessions} sessions (${state.archive.coverageLabel || "none"})${scopeHint}`;
-    const candCount = state.playbooks?.candidates.length ?? 0;
+    const candCount = state.playbooks?.totalCandidates ?? state.playbooks?.candidates.length ?? 0;
     const pbBtn = ui.tabButtons.get("playbooks");
     if (pbBtn) pbBtn.textContent = candCount > 0 ? `Playbooks (${candCount})` : "Playbooks";
   }

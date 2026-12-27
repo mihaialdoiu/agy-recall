@@ -253,6 +253,7 @@ export interface DashboardState {
   playbooks: {
     saved: DashboardBoardEntry[];
     candidates: PlaybookCandidate[];
+    totalCandidates: number;
     dismissedCount: number;
   };
   archive: {
@@ -643,7 +644,7 @@ export function collectDashboardState(
     }
   }
   const savedPlaybookKeys = new Set(savedPlaybooks.map((e) => e.key));
-  const { candidates: playbookCandidates, dismissedCount } = minePlaybookCandidates({
+  const { candidates: playbookCandidates, totalCandidates, dismissedCount } = minePlaybookCandidates({
     catalog,
     scopeLabels: scopeLabelMap,
     savedPlaybookKeys,
@@ -661,6 +662,7 @@ export function collectDashboardState(
     playbooks: {
       saved: savedPlaybooks,
       candidates: playbookCandidates,
+      totalCandidates,
       dismissedCount,
     },
     archive: {

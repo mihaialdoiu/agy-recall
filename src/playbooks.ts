@@ -143,7 +143,7 @@ export function minePlaybookCandidates(opts: {
   maxSessions?: number;
   maxCandidates?: number;
   maxScanMs?: number;
-}): { candidates: PlaybookCandidate[]; dismissedCount: number } {
+}): { candidates: PlaybookCandidate[]; totalCandidates: number; dismissedCount: number } {
   const boardsHome = opts.boardsHome || "";
   const maxSessions = opts.maxSessions ?? 30;
   const maxCandidates = opts.maxCandidates ?? 12;
@@ -244,9 +244,11 @@ export function minePlaybookCandidates(opts: {
     }
   }
 
-  const candidates = [...clustered.values()]
-    .sort((a, b) => b.occurrences - a.occurrences || b.updatedMs - a.updatedMs)
-    .slice(0, maxCandidates);
+  const allSorted = [...clustered.values()].sort(
+    (a, b) => b.occurrences - a.occurrences || b.updatedMs - a.updatedMs,
+  );
+  const totalCandidates = allSorted.length;
+  const candidates = allSorted.slice(0, maxCandidates);
 
-  return { candidates, dismissedCount };
+  return { candidates, totalCandidates, dismissedCount };
 }

@@ -1,10 +1,10 @@
 import { performance } from "node:perf_hooks";
 import { boardPostResult, boardReadResult, pruneExpiredBoardEntries } from "./board.js";
 import { collectDashboardState, DASHBOARD_RESOURCE_URI, saveScopeLabel } from "./dashboard.js";
-import { dismissPlaybookCandidates } from "./playbooks.js";
+import { dismissPlaybookCandidates, minePlaybookCandidates } from "./playbooks.js";
 import { formatScopeKey, parseExplicitScopeKey } from "./scope.js";
 import { searchSessionsResult } from "./search.js";
-import { readSessionResult, resolveConversationContext } from "./store.js";
+import { loadMultiClientCatalog, readSessionResult, resolveConversationContext } from "./store.js";
 import { BLACKBOARD_HIT_SAVED_TOKENS, clearTelemetryEvents, estimateTokens, recordTelemetryEvent } from "./telemetry.js";
 import type { BoardSourceRef, ScopeKey, ToolResult } from "./types.js";
 
@@ -316,6 +316,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         candidateId: { type: "string", minLength: 1 },
         candidateIds: { type: "array", items: { type: "string", minLength: 1 } },
+        dismissAll: { type: "boolean", default: false },
       },
     },
   },
@@ -793,6 +794,42 @@ export function executeToolResult(
       };
     }
     case "dashboard_dismiss_playbook": {
+      const dismissAllFlag = parseStrictBool(args.dismissAll, "dismissAll");
+      if (dismissAllFlag.error) {
+        const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        return {
+          text: dismissAllFlag.error,
+          isError: true,
+          structuredContent: { ok: false, message: dismissAllFlag.error, state },
+        };
+      }
+      if (dismissAllFlag.value) {
+        const { entries: catalog } = loadMultiClientCatalog(dataDir);
+        const currentState = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        const savedPlaybookKeys = new Set(currentState.playbooks.saved.map((e) => e.key));
+        const allMined = minePlaybookCandidates({
+          catalog,
+          scopeLabels: new Map(),
+          savedPlaybookKeys,
+          boardsHome,
+          maxCandidates: Number.MAX_SAFE_INTEGER,
+        });
+        const allIds = allMined.candidates.map((c) => c.id);
+        if (allIds.length > 0) {
+          dismissPlaybookCandidates(allIds, boardsHome);
+        }
+        const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        const msg =
+          allIds.length > 0
+            ? `Dismissed all ${allIds.length} playbook candidate(s).`
+            : "No pending playbook candidates to dismiss.";
+        return {
+          text: msg,
+          isError: false,
+          structuredContent: { ok: true, message: msg, state },
+        };
+      }
+
       const ids: string[] = [];
       if (Array.isArray(args.candidateIds)) {
         for (const item of args.candidateIds) {
@@ -804,7 +841,7 @@ export function executeToolResult(
       if (singleId) ids.push(singleId);
       const uniqueIds = [...new Set(ids)];
       if (uniqueIds.length === 0) {
-        const msg = "Error: candidateId or candidateIds is required.";
+        const msg = "Error: candidateId, candidateIds, or dismissAll=true is required.";
         const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
         return {
           text: msg,

@@ -7,8 +7,10 @@ import test from "node:test";
 import { boardPostResult, boardReadResult, detectSecretPattern, parseBoardEntryFile, serializeBoardEntry } from "../src/board.js";
 import { DASHBOARD_MIME_TYPE, DASHBOARD_RESOURCE_URI, computeCommonWorkspaceParentLabel, loadScopeLabels } from "../src/dashboard.js";
 import { getFtsIndexStats } from "../src/fts-index.js";
+import { minePlaybookCandidates } from "../src/playbooks.js";
 import { searchSessionsResult } from "../src/search.js";
 import { renderBoardSnapshotSection } from "../src/snapshot.js";
+import { loadMultiClientCatalog } from "../src/store.js";
 import {
   BLACKBOARD_HIT_SAVED_TOKENS,
   clearTelemetryEvents,
@@ -959,4 +961,73 @@ test("playbooks miner extracts verified failure->edit->pass candidates, supports
     };
     assert.equal(ssc.state.playbooks.saved.length, 1);
     assert.equal(ssc.state.playbooks.saved[0]!.key, cand.suggestedKey);
+  }));
+
+test("playbooks reports true totalCandidates above cap and dismissAll clears every candidate in one call", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    const sid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    const sysDir = path.join(dataDir, "brain", sid, ".system_generated", "logs");
+    fs.mkdirSync(sysDir, { recursive: true });
+    const now = Date.now();
+    const mkIso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const lines: string[] = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: mkIso(-90_000), content: "Fix three failures" }),
+    ];
+    let step = 1;
+    for (const cmd of ["cmd1", "cmd2", "cmd3"]) {
+      lines.push(
+        JSON.stringify({
+          step_index: step++,
+          type: "PLANNER_RESPONSE",
+          created_at: mkIso(-80_000 + step * 1000),
+          tool_calls: [{ name: "run_command", arguments: { CommandLine: cmd, Cwd: "/repo" } }],
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "GENERIC",
+          created_at: mkIso(-80_000 + step * 1000),
+          content: `Command exited with code 1.\nError in ${cmd}`,
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "PLANNER_RESPONSE",
+          created_at: mkIso(-80_000 + step * 1000),
+          tool_calls: [{ name: "run_command", arguments: { CommandLine: cmd, Cwd: "/repo" } }],
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "GENERIC",
+          created_at: mkIso(-80_000 + step * 1000),
+          content: `Command exited with code 0.\n${cmd} ok`,
+        }),
+      );
+    }
+    fs.writeFileSync(path.join(sysDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const { entries: catalog } = loadMultiClientCatalog(dataDir);
+    const capped = minePlaybookCandidates({
+      catalog,
+      scopeLabels: new Map(),
+      savedPlaybookKeys: new Set(),
+      boardsHome,
+      maxCandidates: 2,
+    });
+    assert.equal(capped.candidates.length, 2);
+    assert.equal(capped.totalCandidates, 3);
+
+    const dismissedAll = executeToolResult(
+      "dashboard_dismiss_playbook",
+      { dismissAll: true },
+      { dataDir, boardsHome },
+    );
+    assert.equal(dismissedAll.isError, false);
+    const sc = dismissedAll.structuredContent as {
+      state: { playbooks: { candidates: unknown[]; totalCandidates: number; dismissedCount: number } };
+    };
+    assert.equal(sc.state.playbooks.candidates.length, 0);
+    assert.equal(sc.state.playbooks.totalCandidates, 0);
+    assert.equal(sc.state.playbooks.dismissedCount, 3);
   }));
