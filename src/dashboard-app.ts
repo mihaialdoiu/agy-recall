@@ -827,7 +827,7 @@ function buildAppShell(): {
   };
 }
 
-const app = new App({ name: "agy-recall-dashboard", version: "0.1.0" }, {});
+const app = new App({ name: "agy-recall-dashboard", version: "0.2.0" }, {});
 const ui = buildAppShell();
 
 function selectTab(id: TabId, moveFocus: boolean): void {

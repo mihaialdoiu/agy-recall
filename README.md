@@ -19,8 +19,9 @@
 - **Project & Global Blackboards** — Store durable rules, architectural decisions, and personal cross-project preferences as local Markdown entries. Active entries are injected at `SessionStart` with optional `ttlDays` expiry for temporary handoffs and a built-in secret-pattern guard.
 - **Multi-Surface Session Archive** — Read-only recall across Antigravity **App**, **CLI**, and **IDE** conversations, artifacts, and Swarm boards. Search with exact `text`, Porter-stemmed FTS5 **`bm25`**, `file_history`, or `error_history` modes, accelerated by `ripgrep` and a persistent SQLite trace cache.
 - **In-Antigravity Memory Dashboard** — Built-in MCP App rendered in the side pane or left sidebar with zero background servers:
-  - **Overview & Costs** — Shared entry counts, archive coverage, p50/p95 latency, estimated token spend, fixed overhead breakdown, and backend status.
+  - **Overview & Costs** — Live auto-refresh (`5s`/`10s`/`30s`/`Off`), **Local Memory Hits & Token Savings** (measured raw vs. distilled tokens kept off the model and unobtrusive API value range), archive coverage, p50/p95 latency, fixed overhead breakdown, and backend status.
   - **Shared Memory** — Browse, filter, create, edit, delete, and prune expired entries with inline-cap meters.
+  - **Playbooks** — Semi-automatic procedural memory mined locally from verified `failure → edits → exit-0 rerun` session patterns, with 1-click **Save as Playbook**, **Dismiss**, and **Dismiss All**.
   - **Latency & Audit** — 7-day token chart, per-operation latency table, and recent audit log.
   - **Archive & Search** — Live search playground, per-project coverage (with multi-folder auto-labeling and custom display-name overrides), and a zero-token **Session Inspector**.
 - **Low Token Footprint & Private by Design** — Heavy tools load lazily (`"eager": false`), keeping fixed baseline overhead at ~634 tokens/turn. Runs 100% locally with zero runtime dependencies and zero outbound network calls.
@@ -66,4 +67,4 @@ npm install; npm run build
 
 MIT License — see [LICENSE](./LICENSE).
 
-`agy-recall` is a standalone fork of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, append-only latency/token telemetry, FTS5 Porter BM25 search, persistent trace caching, ripgrep regex/deduplication, blackboard TTL expiry and secret guards, lazy MCP schema defaults, and multi-folder project auto-labeling with custom display names.
+`agy-recall` is a standalone fork of [`maxLWS/agy-memory`](https://github.com/maxLWS/agy-memory) (Copyright (c) 2026 maxLWS), extended with the in-Antigravity Memory Dashboard MCP App, live **Local Memory Hits & Token Savings** telemetry, semi-automatic **Playbooks** (procedural memory), FTS5 Porter BM25 search, persistent trace caching, ripgrep regex/deduplication, blackboard TTL expiry and secret guards, lazy MCP schema defaults, and multi-folder project auto-labeling with custom display names.

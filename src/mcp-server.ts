@@ -6,7 +6,7 @@ import { executeToolResult, TOOL_DEFINITIONS } from "./tools.js";
 
 const SERVER_INFO = {
   name: "agy-recall",
-  version: "0.1.0",
+  version: "0.2.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

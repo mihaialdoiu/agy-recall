@@ -6152,7 +6152,7 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
 // src/mcp-server.ts
 var SERVER_INFO = {
   name: "agy-recall",
-  version: "0.1.0"
+  version: "0.2.0"
 };
 var SUPPORTED_PROTOCOL_VERSIONS = /* @__PURE__ */ new Set([
   "2024-11-05",
