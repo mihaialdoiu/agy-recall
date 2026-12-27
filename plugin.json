@@ -1,7 +1,7 @@
 {
   "name": "agy-recall",
   "displayName": "agy-recall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "logo": "assets/logo.svg",
   "description": "Project Blackboard, Verbatim Session Archive, and Memory Dashboard for Google Antigravity (App, CLI, and IDE).",
   "author": {

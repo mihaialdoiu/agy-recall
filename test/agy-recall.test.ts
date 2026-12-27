@@ -685,14 +685,14 @@ test("bundled MCP stdio server handles JSONL, LSP (Content-Type before Content-L
     assert.equal(responses.length, 6);
     assert.equal(responses[0]!.id, 0);
     const initResult = responses[0]!.result as Record<string, unknown>;
-    assert.equal((initResult.serverInfo as Record<string, unknown>).version, "0.1.0");
+    assert.equal((initResult.serverInfo as Record<string, unknown>).version, "0.2.0");
     assert.ok(typeof initResult.instructions === "string" && initResult.instructions.includes("board_read"));
     const listedTools = (responses[1]!.result as Record<string, unknown>).tools as Array<{
       name: string;
       description: string;
       annotations?: Record<string, unknown>;
     }>;
-    assert.equal(listedTools.length, 13);
+    assert.equal(listedTools.length, 14);
     const destructiveTools = new Set([
       "board_post",
       "dashboard_save_entry",
@@ -709,7 +709,7 @@ test("bundled MCP stdio server handles JSONL, LSP (Content-Type before Content-L
         if (tool.name === "board_post") {
           assert.equal(tool.annotations.idempotentHint, false);
         }
-      } else if (tool.name === "dashboard_rename_scope") {
+      } else if (tool.name === "dashboard_rename_scope" || tool.name === "dashboard_dismiss_playbook") {
         assert.equal(tool.annotations.readOnlyHint, false);
         assert.equal(tool.annotations.destructiveHint, false);
         assert.equal(tool.annotations.idempotentHint, true);

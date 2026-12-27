@@ -7,8 +7,10 @@ import test from "node:test";
 import { boardPostResult, boardReadResult, detectSecretPattern, parseBoardEntryFile, serializeBoardEntry } from "../src/board.js";
 import { DASHBOARD_MIME_TYPE, DASHBOARD_RESOURCE_URI, computeCommonWorkspaceParentLabel, loadScopeLabels } from "../src/dashboard.js";
 import { getFtsIndexStats } from "../src/fts-index.js";
+import { minePlaybookCandidates } from "../src/playbooks.js";
 import { searchSessionsResult } from "../src/search.js";
 import { renderBoardSnapshotSection } from "../src/snapshot.js";
+import { loadMultiClientCatalog } from "../src/store.js";
 import {
   BLACKBOARD_HIT_SAVED_TOKENS,
   clearTelemetryEvents,
@@ -839,4 +841,193 @@ test("telemetry summarizes savings for new and legacy events and records rawByte
       assert.equal(ev.rawBytes, expectedRawBytes);
       assert.ok((ev.savedEstTokens ?? 0) > 0);
     }
+  }));
+
+test("playbooks miner extracts verified failure->edit->pass candidates, supports dismiss, and lists saved playbooks", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    const sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const sysDir = path.join(dataDir, "brain", sid, ".system_generated", "logs");
+    fs.mkdirSync(sysDir, { recursive: true });
+    const now = Date.now();
+    const mkIso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const transcriptLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: mkIso(-60_000),
+        content: "Fix the failing build",
+      }),
+      // Resolved failure #1: npm test fails (exit 1)
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: mkIso(-55_000),
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: "npm test", Cwd: "/repo" } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        created_at: mkIso(-54_000),
+        content: "Command exited with code 1.\nTypeError: missing export foo in src/app.ts",
+      }),
+      // File edit between failure and passing rerun
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: mkIso(-50_000),
+        tool_calls: [{ name: "edit_file", arguments: { Path: "/repo/src/app.ts", Target: "a", Replacement: "b" } }],
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "GENERIC",
+        created_at: mkIso(-49_000),
+        content: "Made 1 replacement in /repo/src/app.ts.",
+      }),
+      // Passing rerun of npm test (exit 0)
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        created_at: mkIso(-45_000),
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: "npm test", Cwd: "/repo" } }],
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: "GENERIC",
+        created_at: mkIso(-44_000),
+        content: "Command exited with code 0.\nAll tests passed.",
+      }),
+      // Unresolved failure #2: npm run lint fails with no later passing rerun
+      JSON.stringify({
+        step_index: 7,
+        type: "PLANNER_RESPONSE",
+        created_at: mkIso(-40_000),
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: "npm run lint", Cwd: "/repo" } }],
+      }),
+      JSON.stringify({
+        step_index: 8,
+        type: "GENERIC",
+        created_at: mkIso(-39_000),
+        content: "Command exited with code 1.\nLint error: unused var bar",
+      }),
+    ];
+    fs.writeFileSync(path.join(sysDir, "transcript.jsonl"), `${transcriptLines.join("\n")}\n`, "utf8");
+
+    const init = executeToolResult("memory_dashboard", {}, { dataDir, boardsHome });
+    assert.equal(init.isError, false);
+    const sc = init.structuredContent as {
+      playbooks: {
+        saved: Array<{ key: string }>;
+        candidates: Array<{ id: string; suggestedKey: string; invocation: string; editedFiles: string[] }>;
+        dismissedCount: number;
+      };
+    };
+    assert.equal(sc.playbooks.saved.length, 0);
+    assert.equal(sc.playbooks.candidates.length, 1);
+    const cand = sc.playbooks.candidates[0]!;
+    assert.equal(cand.invocation, "npm test");
+    assert.ok(cand.editedFiles.includes("app.ts"), `expected app.ts in ${JSON.stringify(cand.editedFiles)}`);
+    assert.match(cand.suggestedKey, /^playbook-[a-z0-9._-]+$/);
+
+    // Batch dismissing via candidateIds hides all specified candidates and increments dismissedCount
+    const dismissed = executeToolResult(
+      "dashboard_dismiss_playbook",
+      { candidateIds: [cand.id, "extra-batch-id"] },
+      { dataDir, boardsHome },
+    );
+    assert.equal(dismissed.isError, false);
+    const dsc = dismissed.structuredContent as {
+      state: { playbooks: { candidates: unknown[]; dismissedCount: number } };
+    };
+    assert.equal(dsc.state.playbooks.candidates.length, 0);
+    assert.equal(dsc.state.playbooks.dismissedCount, 2);
+
+    // Saving a playbook-* entry surfaces it in state.playbooks.saved
+    const saved = executeToolResult(
+      "dashboard_save_entry",
+      {
+        scopeKey: "global",
+        key: cand.suggestedKey,
+        title: "Fix npm test export",
+        body: "**Trigger:** missing export foo\n\n**Verified fix:** export foo in src/app.ts",
+      },
+      { dataDir, boardsHome },
+    );
+    assert.equal(saved.isError, false);
+    const ssc = saved.structuredContent as {
+      state: { playbooks: { saved: Array<{ key: string }> } };
+    };
+    assert.equal(ssc.state.playbooks.saved.length, 1);
+    assert.equal(ssc.state.playbooks.saved[0]!.key, cand.suggestedKey);
+  }));
+
+test("playbooks reports true totalCandidates above cap and dismissAll clears every candidate in one call", () =>
+  withTempDir((tmpDir) => {
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    const sid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    const sysDir = path.join(dataDir, "brain", sid, ".system_generated", "logs");
+    fs.mkdirSync(sysDir, { recursive: true });
+    const now = Date.now();
+    const mkIso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const lines: string[] = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: mkIso(-90_000), content: "Fix three failures" }),
+    ];
+    let step = 1;
+    for (const cmd of ["cmd1", "cmd2", "cmd3"]) {
+      lines.push(
+        JSON.stringify({
+          step_index: step++,
+          type: "PLANNER_RESPONSE",
+          created_at: mkIso(-80_000 + step * 1000),
+          tool_calls: [{ name: "run_command", arguments: { CommandLine: cmd, Cwd: "/repo" } }],
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "GENERIC",
+          created_at: mkIso(-80_000 + step * 1000),
+          content: `Command exited with code 1.\nError in ${cmd}`,
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "PLANNER_RESPONSE",
+          created_at: mkIso(-80_000 + step * 1000),
+          tool_calls: [{ name: "run_command", arguments: { CommandLine: cmd, Cwd: "/repo" } }],
+        }),
+        JSON.stringify({
+          step_index: step++,
+          type: "GENERIC",
+          created_at: mkIso(-80_000 + step * 1000),
+          content: `Command exited with code 0.\n${cmd} ok`,
+        }),
+      );
+    }
+    fs.writeFileSync(path.join(sysDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const { entries: catalog } = loadMultiClientCatalog(dataDir);
+    const capped = minePlaybookCandidates({
+      catalog,
+      scopeLabels: new Map(),
+      savedPlaybookKeys: new Set(),
+      boardsHome,
+      maxCandidates: 2,
+    });
+    assert.equal(capped.candidates.length, 2);
+    assert.equal(capped.totalCandidates, 3);
+
+    const dismissedAll = executeToolResult(
+      "dashboard_dismiss_playbook",
+      { dismissAll: true },
+      { dataDir, boardsHome },
+    );
+    assert.equal(dismissedAll.isError, false);
+    const sc = dismissedAll.structuredContent as {
+      state: { playbooks: { candidates: unknown[]; totalCandidates: number; dismissedCount: number } };
+    };
+    assert.equal(sc.state.playbooks.candidates.length, 0);
+    assert.equal(sc.state.playbooks.totalCandidates, 0);
+    assert.equal(sc.state.playbooks.dismissedCount, 3);
   }));

@@ -1128,10 +1128,10 @@ function migrateLegacyNotes(opts) {
 
 // src/dashboard.ts
 import { execFileSync as execFileSync3 } from "node:child_process";
-import crypto4 from "node:crypto";
-import fs7 from "node:fs";
+import crypto5 from "node:crypto";
+import fs9 from "node:fs";
 import os2 from "node:os";
-import path7 from "node:path";
+import path9 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/fts-index.ts
@@ -3238,749 +3238,14 @@ Complete BM25 scan (${opts.eligible.length} eligible session(s), ${opts.coverage
   }
 }
 
-// src/snapshot.ts
-var INLINE_BOARD_BYTE_CAP = 1536;
-var RECENT_SIBLING_WINDOW_MS = 7 * 24 * 3600 * 1e3;
-
-// src/telemetry.ts
+// src/playbooks.ts
 import crypto3 from "node:crypto";
-import fs6 from "node:fs";
-import path6 from "node:path";
-var MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
-var KEEP_LINES_ON_ROTATE = 2e3;
-var BLACKBOARD_HIT_SAVED_TOKENS = 2e3;
-function estimateTokens(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
-  return Math.ceil(bytes / 4);
-}
-function getTelemetryFilePath(boardsHome = "") {
-  return path6.join(resolveBoardsHome(boardsHome), "telemetry.jsonl");
-}
-function rotateTelemetryIfNeeded(filePath) {
-  let st;
-  try {
-    st = fs6.statSync(filePath);
-  } catch {
-    return;
-  }
-  if (st.size <= MAX_TELEMETRY_FILE_BYTES) return;
-  const raw = fs6.readFileSync(filePath, "utf8");
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const kept = lines.slice(-KEEP_LINES_ON_ROTATE);
-  const tmpPath = path6.join(
-    path6.dirname(filePath),
-    `.telemetry.tmp.${process.pid}.${crypto3.randomBytes(6).toString("hex")}`
-  );
-  let fd = null;
-  try {
-    fd = fs6.openSync(tmpPath, "wx", 384);
-    fs6.writeFileSync(fd, kept.length > 0 ? `${kept.join("\n")}
-` : "", "utf8");
-    fs6.fsyncSync(fd);
-    fs6.closeSync(fd);
-    fd = null;
-    fs6.renameSync(tmpPath, filePath);
-  } catch {
-    if (fd !== null) {
-      try {
-        fs6.closeSync(fd);
-      } catch {
-      }
-    }
-    try {
-      if (fs6.existsSync(tmpPath)) fs6.unlinkSync(tmpPath);
-    } catch {
-    }
-  }
-}
-function recordTelemetryEvent(event, boardsHome = "") {
-  if (process.env.AGY_RECALL_TELEMETRY === "0" || process.env.AGY_MEMORY_TELEMETRY === "0") return;
-  try {
-    const filePath = getTelemetryFilePath(boardsHome);
-    const dir = path6.dirname(filePath);
-    fs6.mkdirSync(dir, { recursive: true, mode: 448 });
-    rotateTelemetryIfNeeded(filePath);
-    const line = `${JSON.stringify(event)}
-`;
-    const fd = fs6.openSync(filePath, "a", 384);
-    try {
-      fs6.writeFileSync(fd, line, "utf8");
-    } finally {
-      fs6.closeSync(fd);
-    }
-  } catch {
-  }
-}
-function readTelemetryEvents(boardsHome = "", limit = 500) {
-  const filePath = getTelemetryFilePath(boardsHome);
-  let raw;
-  try {
-    raw = fs6.readFileSync(filePath, "utf8");
-  } catch {
-    return [];
-  }
-  const lines = raw.split(/\r?\n/);
-  const events = [];
-  for (let i = lines.length - 1; i >= 0 && events.length < limit; i -= 1) {
-    const line = lines[i]?.trim();
-    if (!line) continue;
-    try {
-      const parsed = JSON.parse(line);
-      if (typeof parsed.ts !== "string" || parsed.kind !== "hook" && parsed.kind !== "tool" || typeof parsed.name !== "string") {
-        continue;
-      }
-      events.push({
-        ts: parsed.ts,
-        kind: parsed.kind,
-        name: parsed.name,
-        scope: typeof parsed.scope === "string" ? parsed.scope : "",
-        durationMs: Number.isFinite(Number(parsed.durationMs)) ? Number(parsed.durationMs) : 0,
-        bytes: Number.isFinite(Number(parsed.bytes)) ? Number(parsed.bytes) : 0,
-        estTokens: Number.isFinite(Number(parsed.estTokens)) ? Number(parsed.estTokens) : 0,
-        ...typeof parsed.rawBytes === "number" && Number.isFinite(parsed.rawBytes) && parsed.rawBytes >= 0 ? { rawBytes: parsed.rawBytes } : {},
-        ...typeof parsed.savedEstTokens === "number" && Number.isFinite(parsed.savedEstTokens) && parsed.savedEstTokens >= 0 ? { savedEstTokens: parsed.savedEstTokens } : {},
-        isError: Boolean(parsed.isError),
-        ...parsed.incomplete !== void 0 ? { incomplete: Boolean(parsed.incomplete) } : {},
-        ...typeof parsed.boardMode === "string" ? { boardMode: parsed.boardMode } : {},
-        ...typeof parsed.entryCount === "number" ? { entryCount: parsed.entryCount } : {},
-        ...typeof parsed.queryPreview === "string" ? { queryPreview: parsed.queryPreview } : {}
-      });
-    } catch {
-    }
-  }
-  events.reverse();
-  return events;
-}
-function clearTelemetryEvents(boardsHome = "") {
-  const filePath = getTelemetryFilePath(boardsHome);
-  try {
-    if (fs6.existsSync(filePath)) {
-      fs6.unlinkSync(filePath);
-    }
-  } catch {
-  }
-}
-function round1(val) {
-  return Math.round(val * 10) / 10;
-}
-function percentile(sorted, p) {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p / 100 * sorted.length) - 1));
-  return sorted[idx] ?? 0;
-}
-function computeLatencyStats(durations) {
-  if (durations.length === 0) {
-    return { count: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
-  }
-  const sorted = [...durations].sort((a, b) => a - b);
-  const sum = sorted.reduce((acc, v) => acc + v, 0);
-  return {
-    count: sorted.length,
-    avgMs: round1(sum / sorted.length),
-    p50Ms: round1(percentile(sorted, 50)),
-    p95Ms: round1(percentile(sorted, 95)),
-    maxMs: round1(sorted[sorted.length - 1] ?? 0)
-  };
-}
-function summarizeTelemetry(events, now = Date.now()) {
-  const hookDurations = [];
-  const toolDurations = [];
-  const toolBuckets = /* @__PURE__ */ new Map();
-  const dayBuckets = /* @__PURE__ */ new Map();
-  const dayKeys = [];
-  for (let i = 6; i >= 0; i -= 1) {
-    const d = new Date(now - i * 24 * 3600 * 1e3);
-    const key = d.toISOString().slice(0, 10);
-    dayKeys.push(key);
-    dayBuckets.set(key, { calls: 0, estTokens: 0, savedEstTokens: 0 });
-  }
-  const todayKey = dayKeys[dayKeys.length - 1] ?? "";
-  const cutoff24h = now - 24 * 3600 * 1e3;
-  let hookEstTokens = 0;
-  let toolEstTokens = 0;
-  let todayEstTokens = 0;
-  let totalSavedEstTokens = 0;
-  let todaySavedEstTokens = 0;
-  let totalHits = 0;
-  let todayHits = 0;
-  let totalRawBytes = 0;
-  let archiveHitCount = 0;
-  let archiveSentTokens = 0;
-  let archiveDistillationTokens = 0;
-  let archiveRawBytes = 0;
-  let blackboardHitCount = 0;
-  let blackboardHitTokens = 0;
-  let errorCount = 0;
-  let incompleteCount = 0;
-  for (const ev of events) {
-    if (ev.isError) errorCount += 1;
-    if (ev.incomplete) incompleteCount += 1;
-    if (ev.kind === "hook") {
-      hookDurations.push(ev.durationMs);
-      hookEstTokens += ev.estTokens;
-    } else {
-      toolDurations.push(ev.durationMs);
-      toolEstTokens += ev.estTokens;
-    }
-    const isArchiveHit = !ev.isError && (ev.name === "search_sessions" || ev.name === "read_session") && typeof ev.rawBytes === "number" && ev.rawBytes > 0;
-    if (isArchiveHit) {
-      archiveHitCount += 1;
-      archiveSentTokens += ev.estTokens;
-    }
-    if (typeof ev.rawBytes === "number" && ev.rawBytes > 0) {
-      totalRawBytes += ev.rawBytes;
-      archiveRawBytes += ev.rawBytes;
-    }
-    let saved = 0;
-    let isBlackboardHit = false;
-    if (typeof ev.savedEstTokens === "number" && ev.savedEstTokens >= 0) {
-      saved = ev.savedEstTokens;
-      if (ev.name === "search_sessions" || ev.name === "read_session") {
-        archiveDistillationTokens += saved;
-      } else if ((ev.name === "SessionStart" || ev.name === "board_read") && saved > 0) {
-        isBlackboardHit = true;
-        blackboardHitCount += 1;
-        blackboardHitTokens += saved;
-      }
-    } else if (ev.name === "SessionStart" && !ev.isError && (ev.entryCount ?? 0) > 0) {
-      saved = BLACKBOARD_HIT_SAVED_TOKENS;
-      isBlackboardHit = true;
-      blackboardHitCount += 1;
-      blackboardHitTokens += saved;
-    } else if (ev.name === "board_read" && !ev.isError && ev.bytes > 120) {
-      saved = BLACKBOARD_HIT_SAVED_TOKENS;
-      isBlackboardHit = true;
-      blackboardHitCount += 1;
-      blackboardHitTokens += saved;
-    }
-    const isHit = isArchiveHit || isBlackboardHit;
-    if (isHit) totalHits += 1;
-    totalSavedEstTokens += saved;
-    const bucket = toolBuckets.get(ev.name) || { durations: [], totalEstTokens: 0, errors: 0 };
-    bucket.durations.push(ev.durationMs);
-    bucket.totalEstTokens += ev.estTokens;
-    if (ev.isError) bucket.errors += 1;
-    toolBuckets.set(ev.name, bucket);
-    const parsedTs = Date.parse(ev.ts);
-    if (!Number.isNaN(parsedTs) && parsedTs >= cutoff24h) {
-      todayEstTokens += ev.estTokens;
-      todaySavedEstTokens += saved;
-      if (isHit) todayHits += 1;
-    }
-    const dateKey = ev.ts.slice(0, 10);
-    const dayBucket = dayBuckets.get(dateKey);
-    if (dayBucket) {
-      dayBucket.calls += 1;
-      dayBucket.estTokens += ev.estTokens;
-      dayBucket.savedEstTokens += saved;
-    } else if (dateKey === todayKey) {
-      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens, savedEstTokens: saved });
-    }
-  }
-  const byTool = [...toolBuckets.entries()].map(([name, info]) => {
-    const stats = computeLatencyStats(info.durations);
-    return {
-      name,
-      count: stats.count,
-      avgMs: stats.avgMs,
-      p95Ms: stats.p95Ms,
-      totalEstTokens: info.totalEstTokens,
-      errors: info.errors
-    };
-  }).sort((a, b) => b.totalEstTokens - a.totalEstTokens || b.count - a.count);
-  const byDay = dayKeys.map((date) => {
-    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0, savedEstTokens: 0 };
-    return { date, calls: b.calls, estTokens: b.estTokens, savedEstTokens: b.savedEstTokens };
-  });
-  return {
-    totalEvents: events.length,
-    hookCount: hookDurations.length,
-    toolCount: toolDurations.length,
-    errorCount,
-    incompleteCount,
-    totalEstTokens: hookEstTokens + toolEstTokens,
-    hookEstTokens,
-    toolEstTokens,
-    todayEstTokens,
-    totalSavedEstTokens,
-    todaySavedEstTokens,
-    totalHits,
-    todayHits,
-    totalRawBytes,
-    savingsBreakdown: {
-      archiveHitCount,
-      archiveSentTokens,
-      archiveDistillationTokens,
-      archiveRawBytes,
-      blackboardHitCount,
-      blackboardHitTokens
-    },
-    hookLatency: computeLatencyStats(hookDurations),
-    toolLatency: computeLatencyStats(toolDurations),
-    byTool,
-    byDay
-  };
-}
-
-// src/dashboard.ts
-var DASHBOARD_RESOURCE_URI = "ui://agy-recall/dashboard.html";
-var DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app";
-var RG_CANDIDATES = process.platform === "win32" ? ["rg", "rg.exe"] : ["rg", "/usr/bin/rg", "/usr/local/bin/rg", "/opt/homebrew/bin/rg"];
-var cachedRgAvailable = null;
-function probeRgAvailable() {
-  if (cachedRgAvailable !== null) return cachedRgAvailable;
-  for (const bin of RG_CANDIDATES) {
-    try {
-      execFileSync3(bin, ["--version"], {
-        timeout: 1500,
-        stdio: ["ignore", "ignore", "ignore"]
-      });
-      cachedRgAvailable = true;
-      return true;
-    } catch {
-    }
-  }
-  cachedRgAvailable = false;
-  return false;
-}
-var TRIVIAL_PARENT_NAMES = /* @__PURE__ */ new Set([
-  "",
-  "users",
-  "home",
-  "projects",
-  "repos",
-  "workspace",
-  "workspaces",
-  "code",
-  "src",
-  "dev",
-  "gitlab",
-  "github"
-]);
-function getScopeLabelsPath(boardsHome = "") {
-  return path7.join(resolveBoardsHome(boardsHome), "scope-labels.json");
-}
-function loadScopeLabels(boardsHome = "") {
-  const filePath = getScopeLabelsPath(boardsHome);
-  try {
-    if (!fs7.existsSync(filePath)) return {};
-    const parsed = JSON.parse(fs7.readFileSync(filePath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v.trim()) {
-        out[k] = v.trim().slice(0, 80);
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-function saveScopeLabel(scopeKey, label, boardsHome = "") {
-  const filePath = getScopeLabelsPath(boardsHome);
-  const dir = path7.dirname(filePath);
-  const labels = loadScopeLabels(boardsHome);
-  const cleaned = String(label || "").trim().slice(0, 80);
-  if (cleaned) {
-    labels[scopeKey] = cleaned;
-  } else {
-    delete labels[scopeKey];
-  }
-  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
-  const tmpPath = path7.join(dir, `.scope-labels.tmp.${process.pid}.${crypto4.randomBytes(6).toString("hex")}`);
-  let fd = null;
-  try {
-    fd = fs7.openSync(tmpPath, "wx", 384);
-    fs7.writeFileSync(fd, `${JSON.stringify(labels, null, 2)}
-`, "utf8");
-    fs7.fsyncSync(fd);
-    fs7.closeSync(fd);
-    fd = null;
-    fs7.renameSync(tmpPath, filePath);
-  } catch (err) {
-    if (fd !== null) {
-      try {
-        fs7.closeSync(fd);
-      } catch {
-      }
-    }
-    try {
-      if (fs7.existsSync(tmpPath)) fs7.unlinkSync(tmpPath);
-    } catch {
-    }
-    throw err;
-  }
-  return labels;
-}
-function computeCommonWorkspaceParentLabel(workspaces) {
-  const normSet = /* @__PURE__ */ new Set();
-  for (const w of workspaces) {
-    const norm = normalizeCanonicalPath(w);
-    if (norm) normSet.add(norm);
-  }
-  const unique = [...normSet];
-  if (unique.length < 2) return "";
-  const homeNorm = normalizeCanonicalPath(os2.homedir());
-  const homeLow = homeNorm.toLowerCase();
-  const parentCounts = /* @__PURE__ */ new Map();
-  for (const ws of unique) {
-    const parent = path7.posix.dirname(ws);
-    if (!parent || parent === ws) continue;
-    const nonEmptyCount = parent.split("/").filter(Boolean).length;
-    if (nonEmptyCount < 2) continue;
-    if (parent === homeNorm || parent.toLowerCase() === homeLow) continue;
-    const baseLow = path7.posix.basename(parent).toLowerCase();
-    if (TRIVIAL_PARENT_NAMES.has(baseLow) || baseLow.includes(".")) continue;
-    parentCounts.set(parent, (parentCounts.get(parent) || 0) + 1);
-  }
-  let bestParent = "";
-  let bestCount = 0;
-  for (const [parent, count] of parentCounts.entries()) {
-    if (count > bestCount) {
-      bestParent = parent;
-      bestCount = count;
-    }
-  }
-  if (bestCount >= 2 && bestCount * 2 >= unique.length) {
-    return path7.posix.basename(bestParent);
-  }
-  return "";
-}
-function getModuleDir() {
-  return path7.dirname(fileURLToPath(import.meta.url));
-}
-function loadDashboardHtml() {
-  const overridePath = (process.env.AGY_RECALL_DASHBOARD_HTML || process.env.AGY_MEMORY_DASHBOARD_HTML || "").trim();
-  if (overridePath && fs7.existsSync(overridePath)) {
-    return fs7.readFileSync(overridePath, "utf8");
-  }
-  const bundledPath = path7.resolve(getModuleDir(), "dashboard.html");
-  if (fs7.existsSync(bundledPath)) {
-    return fs7.readFileSync(bundledPath, "utf8");
-  }
-  throw new Error(`Dashboard HTML not found at ${bundledPath}. Run \`npm run build\` first.`);
-}
-function computeSnapshotMode(entryCount, totalBytes) {
-  if (entryCount === 0) return "empty";
-  return totalBytes <= INLINE_BOARD_BYTE_CAP ? "inline" : "index";
-}
-function isModelVisible(tool) {
-  const uiMeta = tool._meta?.ui;
-  if (!uiMeta || typeof uiMeta !== "object" || Array.isArray(uiMeta)) return true;
-  const vis = uiMeta.visibility;
-  if (!Array.isArray(vis) || vis.length === 0) return true;
-  return vis.includes("model");
-}
-function computeBaselineTokens(pluginRoot, toolDefs) {
-  let rulesBytes = 0;
-  try {
-    const rulesPath = path7.join(pluginRoot, "rules", "AGENTS.md");
-    if (fs7.existsSync(rulesPath)) {
-      rulesBytes = fs7.statSync(rulesPath).size;
-    }
-  } catch {
-    rulesBytes = 0;
-  }
-  let toolEagerConfig = {};
-  try {
-    const mcpCfgPath = path7.join(pluginRoot, "mcp_config.json");
-    if (fs7.existsSync(mcpCfgPath)) {
-      const cfg = JSON.parse(fs7.readFileSync(mcpCfgPath, "utf8"));
-      if (cfg?.mcpServers?.memory?.tools && typeof cfg.mcpServers.memory.tools === "object") {
-        toolEagerConfig = cfg.mcpServers.memory.tools;
-      }
-    }
-  } catch {
-    toolEagerConfig = {};
-  }
-  const eagerTools = [];
-  const lazyTools = [];
-  let eagerSchemaBytes = 0;
-  let lazySchemaBytes = 0;
-  for (const tool of toolDefs) {
-    if (!isModelVisible(tool)) continue;
-    const schemaBytes = Buffer.byteLength(
-      JSON.stringify({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema
-      }),
-      "utf8"
-    );
-    const isLazy = toolEagerConfig[tool.name]?.eager === false;
-    if (isLazy) {
-      lazyTools.push(tool.name);
-      lazySchemaBytes += schemaBytes;
-    } else {
-      eagerTools.push(tool.name);
-      eagerSchemaBytes += schemaBytes;
-    }
-  }
-  const rulesEstTokens = estimateTokens(rulesBytes);
-  const eagerSchemaEstTokens = estimateTokens(eagerSchemaBytes);
-  const lazySavedEstTokens = estimateTokens(lazySchemaBytes);
-  return {
-    rulesBytes,
-    rulesEstTokens,
-    eagerTools,
-    lazyTools,
-    eagerSchemaBytes,
-    eagerSchemaEstTokens,
-    lazySchemaBytes,
-    lazySavedEstTokens,
-    inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
-    inlineBoardCapEstTokens: estimateTokens(INLINE_BOARD_BYTE_CAP),
-    totalFixedEstTokens: rulesEstTokens + eagerSchemaEstTokens
-  };
-}
-function buildScopeLabel(scope, workspaces, customLabels) {
-  const sk = formatScopeKey(scope);
-  const custom = customLabels[sk];
-  if (custom && custom.trim()) return custom.trim();
-  if (scope.kind === "global") return "Global";
-  const commonParent = computeCommonWorkspaceParentLabel(workspaces);
-  if (commonParent) return commonParent;
-  const ws = workspaces.find(Boolean);
-  if (ws) {
-    const label = formatWorkspaceLabel(ws);
-    if (label) return label;
-  }
-  if (scope.kind === "project") return scope.projectId.slice(0, 8);
-  if (scope.kind === "cli_repo") {
-    return path7.posix.basename(path7.posix.dirname(scope.commonGitDir)) || "repo";
-  }
-  if (scope.kind === "cli_workspace") {
-    return path7.posix.basename(scope.root) || "workspace";
-  }
-  return "Unknown";
-}
-function collectDashboardState(opts = {}, toolDefs = []) {
-  const boardsHome = resolveBoardsHome(opts.boardsHome || "");
-  const customLabels = loadScopeLabels(boardsHome);
-  const { entries: catalog, clientCounts, coverageLabel } = loadMultiClientCatalog(opts.dataDir || "");
-  const pluginRoot = path7.resolve(getModuleDir(), "..");
-  let currentScopeObj = null;
-  let currentScope = "";
-  if (opts.conversationId && opts.conversationId.trim()) {
-    const ctx = resolveConversationContext({
-      conversationId: opts.conversationId.trim(),
-      overrideDataDir: opts.dataDir || "",
-      catalog
-    });
-    if (ctx.scopeKey.kind !== "unresolved") {
-      currentScopeObj = ctx.scopeKey;
-      currentScope = formatScopeKey(ctx.scopeKey);
-    }
-  }
-  const projectBuckets = /* @__PURE__ */ new Map();
-  const unresolvedBucket = {
-    sessionCount: 0,
-    latestUpdatedMs: 0,
-    sessions: []
-  };
-  const dirToScope = /* @__PURE__ */ new Map();
-  const registerScope = (scope, label) => {
-    if (scope.kind === "unresolved") return;
-    const keyStr = formatScopeKey(scope);
-    const dirName = path7.basename(scopeKeyToBoardDir(scope, boardsHome));
-    dirToScope.set(dirName, { scope, scopeKey: keyStr, label });
-  };
-  registerScope({ kind: "global" }, "Global");
-  for (const s of catalog) {
-    const preview = {
-      sessionId: s.sessionId,
-      shortId: s.shortId,
-      title: s.title || "(untitled)",
-      updatedMs: s.updatedMs,
-      client: s.client,
-      stepCount: s.stepCount
-    };
-    if (s.scopeKey.kind === "unresolved") {
-      unresolvedBucket.sessionCount += 1;
-      if (s.updatedMs > unresolvedBucket.latestUpdatedMs) unresolvedBucket.latestUpdatedMs = s.updatedMs;
-      unresolvedBucket.sessions.push(preview);
-      continue;
-    }
-    const sk = formatScopeKey(s.scopeKey);
-    let existing = projectBuckets.get(sk);
-    if (!existing) {
-      existing = {
-        scope: s.scopeKey,
-        workspaces: /* @__PURE__ */ new Set(),
-        sessionCount: 0,
-        latestUpdatedMs: 0,
-        sessions: []
-      };
-      projectBuckets.set(sk, existing);
-    }
-    existing.sessionCount += 1;
-    if (s.updatedMs > existing.latestUpdatedMs) existing.latestUpdatedMs = s.updatedMs;
-    existing.sessions.push(preview);
-    for (const w of s.workspaces) {
-      if (w) existing.workspaces.add(w);
-    }
-  }
-  const projects = [];
-  for (const [scopeKey, info] of projectBuckets.entries()) {
-    const wsList = [...info.workspaces];
-    const label = buildScopeLabel(info.scope, wsList, customLabels);
-    registerScope(info.scope, label);
-    const folderNames = [];
-    for (const w of wsList) {
-      const fn = formatWorkspaceLabel(w);
-      if (fn && !folderNames.includes(fn)) folderNames.push(fn);
-    }
-    const recentSessions = [...info.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8);
-    projects.push({
-      label,
-      scopeKey,
-      sessionCount: info.sessionCount,
-      latestUpdatedMs: info.latestUpdatedMs,
-      workspaces: folderNames,
-      hasCustomLabel: Boolean(customLabels[scopeKey]),
-      recentSessions
-    });
-  }
-  projects.sort((a, b) => b.latestUpdatedMs - a.latestUpdatedMs);
-  const topProjects = projects.slice(0, 20);
-  if (unresolvedBucket.sessionCount > 0) {
-    topProjects.push({
-      label: "Unscoped / Legacy IDE",
-      scopeKey: "unresolved",
-      sessionCount: unresolvedBucket.sessionCount,
-      latestUpdatedMs: unresolvedBucket.latestUpdatedMs,
-      workspaces: [],
-      hasCustomLabel: false,
-      recentSessions: [...unresolvedBucket.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8)
-    });
-  }
-  if (currentScopeObj) {
-    const currentBucket = projectBuckets.get(currentScope);
-    const currentWsList = currentBucket ? [...currentBucket.workspaces] : [];
-    registerScope(currentScopeObj, buildScopeLabel(currentScopeObj, currentWsList, customLabels));
-  }
-  const boards = [];
-  const seenDirs = /* @__PURE__ */ new Set();
-  const boardsRoot = path7.join(boardsHome, "boards");
-  const addBoardForScope = (scope, label) => {
-    if (scope.kind === "unresolved") return;
-    const boardDir = scopeKeyToBoardDir(scope, boardsHome);
-    const dirName = path7.basename(boardDir);
-    if (seenDirs.has(dirName)) return;
-    seenDirs.add(dirName);
-    const now = Date.now();
-    const scopeKey = formatScopeKey(scope);
-    const rawEntries = loadBoardEntries(scope, boardsHome);
-    const mappedEntries = rawEntries.map((e) => {
-      const bytes = Buffer.byteLength(e.body, "utf8");
-      const isExpired = isBoardEntryExpired(e, now);
-      return {
-        key: e.key,
-        title: e.title,
-        body: e.body,
-        revision: e.revision,
-        updatedAt: e.updatedAt,
-        ...e.expiresAt !== void 0 ? { expiresAt: e.expiresAt } : {},
-        isExpired,
-        bytes,
-        estTokens: estimateTokens(bytes),
-        ...e.source ? { source: e.source } : {},
-        filePath: e.filePath,
-        scopeKey,
-        scopeLabel: label
-      };
-    });
-    const activeEntries = mappedEntries.filter((e) => !e.isExpired);
-    const expiredCount = mappedEntries.length - activeEntries.length;
-    const totalBytes = activeEntries.reduce((acc, e) => acc + e.bytes, 0);
-    boards.push({
-      scopeKey,
-      label,
-      dirName,
-      editable: parseExplicitScopeKey(scopeKey) !== null,
-      entryCount: mappedEntries.length,
-      expiredCount,
-      totalBytes,
-      estTokens: estimateTokens(totalBytes),
-      snapshotMode: computeSnapshotMode(activeEntries.length, totalBytes),
-      entries: mappedEntries
-    });
-  };
-  addBoardForScope({ kind: "global" }, "Global");
-  if (currentScopeObj && currentScopeObj.kind !== "global") {
-    const known = dirToScope.get(path7.basename(scopeKeyToBoardDir(currentScopeObj, boardsHome)));
-    addBoardForScope(currentScopeObj, known?.label || buildScopeLabel(currentScopeObj, [], customLabels));
-  }
-  try {
-    if (fs7.existsSync(boardsRoot)) {
-      const dirNames = fs7.readdirSync(boardsRoot).sort();
-      for (const dirName of dirNames) {
-        if (seenDirs.has(dirName) || dirName.startsWith(".")) continue;
-        const fullDir = path7.join(boardsRoot, dirName);
-        try {
-          if (!fs7.statSync(fullDir).isDirectory()) continue;
-        } catch {
-          continue;
-        }
-        const mapped = dirToScope.get(dirName);
-        if (mapped) {
-          addBoardForScope(mapped.scope, mapped.label);
-        }
-      }
-    }
-  } catch {
-  }
-  boards.sort((a, b) => {
-    if (a.scopeKey === "global") return -1;
-    if (b.scopeKey === "global") return 1;
-    if (currentScope && a.scopeKey === currentScope) return -1;
-    if (currentScope && b.scopeKey === currentScope) return 1;
-    if (b.entryCount !== a.entryCount) return b.entryCount - a.entryCount;
-    return a.label.localeCompare(b.label);
-  });
-  const totalEntries = boards.reduce((acc, b) => acc + b.entryCount, 0);
-  const totalExpiredEntries = boards.reduce((acc, b) => acc + b.expiredCount, 0);
-  const events = readTelemetryEvents(boardsHome, 500);
-  const summary = summarizeTelemetry(events);
-  return {
-    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    boardsHome,
-    currentScope,
-    inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
-    totalEntries,
-    totalExpiredEntries,
-    boards,
-    archive: {
-      totalSessions: catalog.length,
-      clientCounts,
-      coverageLabel,
-      projects: topProjects
-    },
-    backends: {
-      nodeVersion: process.version,
-      sqliteBackend: getNodeSqliteCtor() ? "node:sqlite" : "sqlite3 / fallback",
-      rgAvailable: probeRgAvailable(),
-      ftsIndex: getFtsIndexStats(boardsHome)
-    },
-    baselineTokens: computeBaselineTokens(pluginRoot, toolDefs),
-    telemetry: {
-      ...summary,
-      recentEvents: [...events].reverse().slice(0, 80)
-    }
-  };
-}
-
-// src/tools.ts
-import { performance } from "node:perf_hooks";
-
-// src/search.ts
-import { execFileSync as execFileSync4 } from "node:child_process";
-import fs9 from "node:fs";
+import fs7 from "node:fs";
+import path7 from "node:path";
 
 // src/trace.ts
-import fs8 from "node:fs";
-import path8 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 var MAX_TRACE_CACHE = 48;
 var MAX_PERSISTENT_TRACE_ROWS = 500;
 var IS_WIN = process.platform === "win32";
@@ -3989,8 +3254,8 @@ function openPersistentTraceCache() {
   const DatabaseSync = getNodeSqliteCtor();
   if (!DatabaseSync) return null;
   try {
-    const dbPath = path8.join(resolveBoardsHome(), "trace-cache.db");
-    fs8.mkdirSync(path8.dirname(dbPath), { recursive: true, mode: 448 });
+    const dbPath = path6.join(resolveBoardsHome(), "trace-cache.db");
+    fs6.mkdirSync(path6.dirname(dbPath), { recursive: true, mode: 448 });
     const db = new DatabaseSync(dbPath, { timeout: 1e3 });
     if (typeof db.exec === "function") {
       db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
@@ -4112,7 +3377,7 @@ function extractFileToolPaths(toolName, args) {
   const pushPath = (raw, isWrite) => {
     if (typeof raw !== "string" || !raw.trim()) return;
     const val = raw.trim();
-    const joined = cwd && !path8.isAbsolute(val) && !/^[a-zA-Z]:[\\/]/.test(val) ? path8.posix.join(cwd.replace(/\\/g, "/"), val) : val;
+    const joined = cwd && !path6.isAbsolute(val) && !/^[a-zA-Z]:[\\/]/.test(val) ? path6.posix.join(cwd.replace(/\\/g, "/"), val) : val;
     out.push({ path: joined, isWrite });
   };
   if (SINGLE_WRITE_TOOLS.has(low)) {
@@ -4216,7 +3481,7 @@ function extractSessionTraceDoc(entry, budget) {
   const filePath = entry.paths.transcriptPath;
   let st;
   try {
-    st = fs8.statSync(filePath);
+    st = fs6.statSync(filePath);
   } catch (err) {
     if (budget) {
       budget.incomplete = true;
@@ -4565,7 +3830,940 @@ ${coverageBanner}`,
   return { text: truncateUtf8(lines.join("\n"), maxChars), isError: false };
 }
 
+// src/playbooks.ts
+function getDismissedPath(boardsHome = "") {
+  return path7.join(resolveBoardsHome(boardsHome), "dismissed-playbooks.json");
+}
+function loadDismissedPlaybooks(boardsHome = "") {
+  const filePath = getDismissedPath(boardsHome);
+  try {
+    if (!fs7.existsSync(filePath)) return /* @__PURE__ */ new Set();
+    const parsed = JSON.parse(fs7.readFileSync(filePath, "utf8"));
+    if (!Array.isArray(parsed)) return /* @__PURE__ */ new Set();
+    const out = /* @__PURE__ */ new Set();
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim()) out.add(item.trim());
+    }
+    return out;
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+}
+function dismissPlaybookCandidates(candidateIds, boardsHome = "") {
+  const dismissed = loadDismissedPlaybooks(boardsHome);
+  const valid = candidateIds.map((id) => String(id || "").trim()).filter(Boolean);
+  if (valid.length === 0) return dismissed;
+  for (const id of valid) dismissed.add(id);
+  const filePath = getDismissedPath(boardsHome);
+  const dir = path7.dirname(filePath);
+  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = path7.join(dir, `.dismissed-playbooks.tmp.${process.pid}.${crypto3.randomBytes(6).toString("hex")}`);
+  let fd = null;
+  try {
+    fd = fs7.openSync(tmpPath, "wx", 384);
+    fs7.writeFileSync(fd, `${JSON.stringify([...dismissed].sort(), null, 2)}
+`, "utf8");
+    fs7.fsyncSync(fd);
+    fs7.closeSync(fd);
+    fd = null;
+    fs7.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs7.closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      if (fs7.existsSync(tmpPath)) fs7.unlinkSync(tmpPath);
+    } catch {
+    }
+    throw err;
+  }
+  return dismissed;
+}
+function normalizeErrorSignature(snippet) {
+  return String(snippet || "").toLowerCase().replace(/\b[0-9a-f]{7,64}\b/g, "<hex>").replace(/\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?z?/g, "<ts>").replace(/:\d+(?::\d+)?\b/g, ":<n>").replace(/\b\d+\b/g, "<n>").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+function buildSuggestedKey(invocation, id) {
+  const cleaned = String(invocation || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/g, "");
+  const cmdSlug = cleaned || "fix";
+  const key = `playbook-${cmdSlug}-${id.slice(0, 4)}`;
+  return key.slice(0, 64).replace(/[^a-z0-9._-]+/g, "-").replace(/-+$/g, "");
+}
+function buildSuggestedTitle(invocation) {
+  const short = String(invocation || "").trim().replace(/\s+/g, " ").slice(0, 56);
+  return short ? `Fix: ${short}` : "Verified Fix Playbook";
+}
+function buildSuggestedBody(opts) {
+  const fileLine = opts.editedFiles.length > 0 ? opts.editedFiles.map((f) => `\`${f}\``).join(", ") : "(command/config adjustment)";
+  return [
+    `**Trigger:** \`${opts.invocation}\` \u2014 \`${opts.errorSnippet.slice(0, 200)}\``,
+    "",
+    "**Verified fix:**",
+    `- Files updated: ${fileLine}`,
+    `- Re-ran \`${opts.invocation}\` \u2192 passed (exit 0)`,
+    "",
+    `**Source:** session \`${opts.shortId}\` (step \`#${opts.stepIndex}\`)`
+  ].join("\n");
+}
+function minePlaybookCandidates(opts) {
+  const boardsHome = opts.boardsHome || "";
+  const maxSessions = opts.maxSessions ?? 30;
+  const maxCandidates = opts.maxCandidates ?? 12;
+  const maxScanMs = opts.maxScanMs ?? 1200;
+  const dismissed = loadDismissedPlaybooks(boardsHome);
+  const dismissedCount = dismissed.size;
+  const recentSessions = opts.catalog.filter((s) => !s.isChild).sort((a, b) => b.updatedMs - a.updatedMs).slice(0, maxSessions);
+  const budget = createScanBudget(void 0, maxScanMs);
+  const clustered = /* @__PURE__ */ new Map();
+  for (const entry of recentSessions) {
+    if (Date.now() - budget.startedAtMs > budget.maxScanMs) break;
+    const doc = extractSessionTraceDoc(entry, budget);
+    if (doc.errorEvents.length === 0 || doc.passEvents.length === 0) continue;
+    const rawScopeKey = entry.scopeKey.kind !== "unresolved" ? formatScopeKey(entry.scopeKey) : "global";
+    const scopeLabel = opts.scopeLabels.get(rawScopeKey) || (rawScopeKey === "global" ? "Global" : rawScopeKey);
+    for (const err of doc.errorEvents) {
+      const pass = doc.passEvents.find((p) => p.stepIndex > err.stepIndex && p.commandKey === err.commandKey);
+      if (!pass) continue;
+      const sigHash = crypto3.createHash("sha256").update(`${err.commandKey}
+${normalizeErrorSignature(err.errorSnippet)}`).digest("hex").slice(0, 12);
+      if (dismissed.has(sigHash)) continue;
+      const suggestedKey = buildSuggestedKey(err.invocation, sigHash);
+      if (opts.savedPlaybookKeys.has(suggestedKey)) continue;
+      const editedFiles = [];
+      const seenFiles = /* @__PURE__ */ new Set();
+      for (const f of doc.fileEvents) {
+        if (f.outcome !== "write_succeeded") continue;
+        if (f.stepIndex <= err.stepIndex || f.stepIndex > pass.stepIndex) continue;
+        const label = f.basename || f.rawPath;
+        if (!label || seenFiles.has(label)) continue;
+        seenFiles.add(label);
+        editedFiles.push(label);
+        if (editedFiles.length >= 6) break;
+      }
+      const existing = clustered.get(sigHash);
+      if (existing) {
+        existing.occurrences += 1;
+        if (entry.updatedMs > existing.updatedMs) {
+          existing.updatedMs = entry.updatedMs;
+          existing.sessionId = entry.sessionId;
+          existing.shortId = entry.shortId;
+          existing.stepIndex = err.stepIndex;
+          if (editedFiles.length > 0) {
+            existing.editedFiles = editedFiles;
+            existing.suggestedBody = buildSuggestedBody({
+              invocation: existing.invocation,
+              errorSnippet: existing.errorSnippet,
+              editedFiles,
+              shortId: entry.shortId,
+              stepIndex: err.stepIndex
+            });
+          }
+        }
+        continue;
+      }
+      const cleanInvocation = err.invocation.trim().slice(0, 140);
+      const cleanSnippet = err.errorSnippet.trim().replace(/\s+/g, " ").slice(0, 220);
+      clustered.set(sigHash, {
+        id: sigHash,
+        suggestedKey,
+        suggestedTitle: buildSuggestedTitle(cleanInvocation),
+        trigger: `${cleanInvocation} \u2014 ${cleanSnippet}`.slice(0, 180),
+        errorSnippet: cleanSnippet,
+        invocation: cleanInvocation,
+        editedFiles,
+        suggestedBody: buildSuggestedBody({
+          invocation: cleanInvocation,
+          errorSnippet: cleanSnippet,
+          editedFiles,
+          shortId: entry.shortId,
+          stepIndex: err.stepIndex
+        }),
+        scopeKey: rawScopeKey,
+        scopeLabel,
+        occurrences: 1,
+        sessionId: entry.sessionId,
+        shortId: entry.shortId,
+        stepIndex: err.stepIndex,
+        updatedMs: entry.updatedMs
+      });
+    }
+  }
+  const allSorted = [...clustered.values()].sort(
+    (a, b) => b.occurrences - a.occurrences || b.updatedMs - a.updatedMs
+  );
+  const totalCandidates = allSorted.length;
+  const candidates = allSorted.slice(0, maxCandidates);
+  return { candidates, totalCandidates, dismissedCount };
+}
+
+// src/snapshot.ts
+var INLINE_BOARD_BYTE_CAP = 1536;
+var RECENT_SIBLING_WINDOW_MS = 7 * 24 * 3600 * 1e3;
+
+// src/telemetry.ts
+import crypto4 from "node:crypto";
+import fs8 from "node:fs";
+import path8 from "node:path";
+var MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
+var KEEP_LINES_ON_ROTATE = 2e3;
+var BLACKBOARD_HIT_SAVED_TOKENS = 2e3;
+function estimateTokens(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  return Math.ceil(bytes / 4);
+}
+function getTelemetryFilePath(boardsHome = "") {
+  return path8.join(resolveBoardsHome(boardsHome), "telemetry.jsonl");
+}
+function rotateTelemetryIfNeeded(filePath) {
+  let st;
+  try {
+    st = fs8.statSync(filePath);
+  } catch {
+    return;
+  }
+  if (st.size <= MAX_TELEMETRY_FILE_BYTES) return;
+  const raw = fs8.readFileSync(filePath, "utf8");
+  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const kept = lines.slice(-KEEP_LINES_ON_ROTATE);
+  const tmpPath = path8.join(
+    path8.dirname(filePath),
+    `.telemetry.tmp.${process.pid}.${crypto4.randomBytes(6).toString("hex")}`
+  );
+  let fd = null;
+  try {
+    fd = fs8.openSync(tmpPath, "wx", 384);
+    fs8.writeFileSync(fd, kept.length > 0 ? `${kept.join("\n")}
+` : "", "utf8");
+    fs8.fsyncSync(fd);
+    fs8.closeSync(fd);
+    fd = null;
+    fs8.renameSync(tmpPath, filePath);
+  } catch {
+    if (fd !== null) {
+      try {
+        fs8.closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      if (fs8.existsSync(tmpPath)) fs8.unlinkSync(tmpPath);
+    } catch {
+    }
+  }
+}
+function recordTelemetryEvent(event, boardsHome = "") {
+  if (process.env.AGY_RECALL_TELEMETRY === "0" || process.env.AGY_MEMORY_TELEMETRY === "0") return;
+  try {
+    const filePath = getTelemetryFilePath(boardsHome);
+    const dir = path8.dirname(filePath);
+    fs8.mkdirSync(dir, { recursive: true, mode: 448 });
+    rotateTelemetryIfNeeded(filePath);
+    const line = `${JSON.stringify(event)}
+`;
+    const fd = fs8.openSync(filePath, "a", 384);
+    try {
+      fs8.writeFileSync(fd, line, "utf8");
+    } finally {
+      fs8.closeSync(fd);
+    }
+  } catch {
+  }
+}
+function readTelemetryEvents(boardsHome = "", limit = 500) {
+  const filePath = getTelemetryFilePath(boardsHome);
+  let raw;
+  try {
+    raw = fs8.readFileSync(filePath, "utf8");
+  } catch {
+    return [];
+  }
+  const lines = raw.split(/\r?\n/);
+  const events = [];
+  for (let i = lines.length - 1; i >= 0 && events.length < limit; i -= 1) {
+    const line = lines[i]?.trim();
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed.ts !== "string" || parsed.kind !== "hook" && parsed.kind !== "tool" || typeof parsed.name !== "string") {
+        continue;
+      }
+      events.push({
+        ts: parsed.ts,
+        kind: parsed.kind,
+        name: parsed.name,
+        scope: typeof parsed.scope === "string" ? parsed.scope : "",
+        durationMs: Number.isFinite(Number(parsed.durationMs)) ? Number(parsed.durationMs) : 0,
+        bytes: Number.isFinite(Number(parsed.bytes)) ? Number(parsed.bytes) : 0,
+        estTokens: Number.isFinite(Number(parsed.estTokens)) ? Number(parsed.estTokens) : 0,
+        ...typeof parsed.rawBytes === "number" && Number.isFinite(parsed.rawBytes) && parsed.rawBytes >= 0 ? { rawBytes: parsed.rawBytes } : {},
+        ...typeof parsed.savedEstTokens === "number" && Number.isFinite(parsed.savedEstTokens) && parsed.savedEstTokens >= 0 ? { savedEstTokens: parsed.savedEstTokens } : {},
+        isError: Boolean(parsed.isError),
+        ...parsed.incomplete !== void 0 ? { incomplete: Boolean(parsed.incomplete) } : {},
+        ...typeof parsed.boardMode === "string" ? { boardMode: parsed.boardMode } : {},
+        ...typeof parsed.entryCount === "number" ? { entryCount: parsed.entryCount } : {},
+        ...typeof parsed.queryPreview === "string" ? { queryPreview: parsed.queryPreview } : {}
+      });
+    } catch {
+    }
+  }
+  events.reverse();
+  return events;
+}
+function clearTelemetryEvents(boardsHome = "") {
+  const filePath = getTelemetryFilePath(boardsHome);
+  try {
+    if (fs8.existsSync(filePath)) {
+      fs8.unlinkSync(filePath);
+    }
+  } catch {
+  }
+}
+function round1(val) {
+  return Math.round(val * 10) / 10;
+}
+function percentile(sorted, p) {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p / 100 * sorted.length) - 1));
+  return sorted[idx] ?? 0;
+}
+function computeLatencyStats(durations) {
+  if (durations.length === 0) {
+    return { count: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
+  }
+  const sorted = [...durations].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  return {
+    count: sorted.length,
+    avgMs: round1(sum / sorted.length),
+    p50Ms: round1(percentile(sorted, 50)),
+    p95Ms: round1(percentile(sorted, 95)),
+    maxMs: round1(sorted[sorted.length - 1] ?? 0)
+  };
+}
+function summarizeTelemetry(events, now = Date.now()) {
+  const hookDurations = [];
+  const toolDurations = [];
+  const toolBuckets = /* @__PURE__ */ new Map();
+  const dayBuckets = /* @__PURE__ */ new Map();
+  const dayKeys = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(now - i * 24 * 3600 * 1e3);
+    const key = d.toISOString().slice(0, 10);
+    dayKeys.push(key);
+    dayBuckets.set(key, { calls: 0, estTokens: 0, savedEstTokens: 0 });
+  }
+  const todayKey = dayKeys[dayKeys.length - 1] ?? "";
+  const cutoff24h = now - 24 * 3600 * 1e3;
+  let hookEstTokens = 0;
+  let toolEstTokens = 0;
+  let todayEstTokens = 0;
+  let totalSavedEstTokens = 0;
+  let todaySavedEstTokens = 0;
+  let totalHits = 0;
+  let todayHits = 0;
+  let totalRawBytes = 0;
+  let archiveHitCount = 0;
+  let archiveSentTokens = 0;
+  let archiveDistillationTokens = 0;
+  let archiveRawBytes = 0;
+  let blackboardHitCount = 0;
+  let blackboardHitTokens = 0;
+  let errorCount = 0;
+  let incompleteCount = 0;
+  for (const ev of events) {
+    if (ev.isError) errorCount += 1;
+    if (ev.incomplete) incompleteCount += 1;
+    if (ev.kind === "hook") {
+      hookDurations.push(ev.durationMs);
+      hookEstTokens += ev.estTokens;
+    } else {
+      toolDurations.push(ev.durationMs);
+      toolEstTokens += ev.estTokens;
+    }
+    const isArchiveHit = !ev.isError && (ev.name === "search_sessions" || ev.name === "read_session") && typeof ev.rawBytes === "number" && ev.rawBytes > 0;
+    if (isArchiveHit) {
+      archiveHitCount += 1;
+      archiveSentTokens += ev.estTokens;
+    }
+    if (typeof ev.rawBytes === "number" && ev.rawBytes > 0) {
+      totalRawBytes += ev.rawBytes;
+      archiveRawBytes += ev.rawBytes;
+    }
+    let saved = 0;
+    let isBlackboardHit = false;
+    if (typeof ev.savedEstTokens === "number" && ev.savedEstTokens >= 0) {
+      saved = ev.savedEstTokens;
+      if (ev.name === "search_sessions" || ev.name === "read_session") {
+        archiveDistillationTokens += saved;
+      } else if ((ev.name === "SessionStart" || ev.name === "board_read") && saved > 0) {
+        isBlackboardHit = true;
+        blackboardHitCount += 1;
+        blackboardHitTokens += saved;
+      }
+    } else if (ev.name === "SessionStart" && !ev.isError && (ev.entryCount ?? 0) > 0) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    } else if (ev.name === "board_read" && !ev.isError && ev.bytes > 120) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    }
+    const isHit = isArchiveHit || isBlackboardHit;
+    if (isHit) totalHits += 1;
+    totalSavedEstTokens += saved;
+    const bucket = toolBuckets.get(ev.name) || { durations: [], totalEstTokens: 0, errors: 0 };
+    bucket.durations.push(ev.durationMs);
+    bucket.totalEstTokens += ev.estTokens;
+    if (ev.isError) bucket.errors += 1;
+    toolBuckets.set(ev.name, bucket);
+    const parsedTs = Date.parse(ev.ts);
+    if (!Number.isNaN(parsedTs) && parsedTs >= cutoff24h) {
+      todayEstTokens += ev.estTokens;
+      todaySavedEstTokens += saved;
+      if (isHit) todayHits += 1;
+    }
+    const dateKey = ev.ts.slice(0, 10);
+    const dayBucket = dayBuckets.get(dateKey);
+    if (dayBucket) {
+      dayBucket.calls += 1;
+      dayBucket.estTokens += ev.estTokens;
+      dayBucket.savedEstTokens += saved;
+    } else if (dateKey === todayKey) {
+      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens, savedEstTokens: saved });
+    }
+  }
+  const byTool = [...toolBuckets.entries()].map(([name, info]) => {
+    const stats = computeLatencyStats(info.durations);
+    return {
+      name,
+      count: stats.count,
+      avgMs: stats.avgMs,
+      p95Ms: stats.p95Ms,
+      totalEstTokens: info.totalEstTokens,
+      errors: info.errors
+    };
+  }).sort((a, b) => b.totalEstTokens - a.totalEstTokens || b.count - a.count);
+  const byDay = dayKeys.map((date) => {
+    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0, savedEstTokens: 0 };
+    return { date, calls: b.calls, estTokens: b.estTokens, savedEstTokens: b.savedEstTokens };
+  });
+  return {
+    totalEvents: events.length,
+    hookCount: hookDurations.length,
+    toolCount: toolDurations.length,
+    errorCount,
+    incompleteCount,
+    totalEstTokens: hookEstTokens + toolEstTokens,
+    hookEstTokens,
+    toolEstTokens,
+    todayEstTokens,
+    totalSavedEstTokens,
+    todaySavedEstTokens,
+    totalHits,
+    todayHits,
+    totalRawBytes,
+    savingsBreakdown: {
+      archiveHitCount,
+      archiveSentTokens,
+      archiveDistillationTokens,
+      archiveRawBytes,
+      blackboardHitCount,
+      blackboardHitTokens
+    },
+    hookLatency: computeLatencyStats(hookDurations),
+    toolLatency: computeLatencyStats(toolDurations),
+    byTool,
+    byDay
+  };
+}
+
+// src/dashboard.ts
+var DASHBOARD_RESOURCE_URI = "ui://agy-recall/dashboard.html";
+var DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app";
+var RG_CANDIDATES = process.platform === "win32" ? ["rg", "rg.exe"] : ["rg", "/usr/bin/rg", "/usr/local/bin/rg", "/opt/homebrew/bin/rg"];
+var cachedRgAvailable = null;
+function probeRgAvailable() {
+  if (cachedRgAvailable !== null) return cachedRgAvailable;
+  for (const bin of RG_CANDIDATES) {
+    try {
+      execFileSync3(bin, ["--version"], {
+        timeout: 1500,
+        stdio: ["ignore", "ignore", "ignore"]
+      });
+      cachedRgAvailable = true;
+      return true;
+    } catch {
+    }
+  }
+  cachedRgAvailable = false;
+  return false;
+}
+var TRIVIAL_PARENT_NAMES = /* @__PURE__ */ new Set([
+  "",
+  "users",
+  "home",
+  "projects",
+  "repos",
+  "workspace",
+  "workspaces",
+  "code",
+  "src",
+  "dev",
+  "gitlab",
+  "github"
+]);
+function getScopeLabelsPath(boardsHome = "") {
+  return path9.join(resolveBoardsHome(boardsHome), "scope-labels.json");
+}
+function loadScopeLabels(boardsHome = "") {
+  const filePath = getScopeLabelsPath(boardsHome);
+  try {
+    if (!fs9.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs9.readFileSync(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && v.trim()) {
+        out[k] = v.trim().slice(0, 80);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+function saveScopeLabel(scopeKey, label, boardsHome = "") {
+  const filePath = getScopeLabelsPath(boardsHome);
+  const dir = path9.dirname(filePath);
+  const labels = loadScopeLabels(boardsHome);
+  const cleaned = String(label || "").trim().slice(0, 80);
+  if (cleaned) {
+    labels[scopeKey] = cleaned;
+  } else {
+    delete labels[scopeKey];
+  }
+  fs9.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = path9.join(dir, `.scope-labels.tmp.${process.pid}.${crypto5.randomBytes(6).toString("hex")}`);
+  let fd = null;
+  try {
+    fd = fs9.openSync(tmpPath, "wx", 384);
+    fs9.writeFileSync(fd, `${JSON.stringify(labels, null, 2)}
+`, "utf8");
+    fs9.fsyncSync(fd);
+    fs9.closeSync(fd);
+    fd = null;
+    fs9.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs9.closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      if (fs9.existsSync(tmpPath)) fs9.unlinkSync(tmpPath);
+    } catch {
+    }
+    throw err;
+  }
+  return labels;
+}
+function computeCommonWorkspaceParentLabel(workspaces) {
+  const normSet = /* @__PURE__ */ new Set();
+  for (const w of workspaces) {
+    const norm = normalizeCanonicalPath(w);
+    if (norm) normSet.add(norm);
+  }
+  const unique = [...normSet];
+  if (unique.length < 2) return "";
+  const homeNorm = normalizeCanonicalPath(os2.homedir());
+  const homeLow = homeNorm.toLowerCase();
+  const parentCounts = /* @__PURE__ */ new Map();
+  for (const ws of unique) {
+    const parent = path9.posix.dirname(ws);
+    if (!parent || parent === ws) continue;
+    const nonEmptyCount = parent.split("/").filter(Boolean).length;
+    if (nonEmptyCount < 2) continue;
+    if (parent === homeNorm || parent.toLowerCase() === homeLow) continue;
+    const baseLow = path9.posix.basename(parent).toLowerCase();
+    if (TRIVIAL_PARENT_NAMES.has(baseLow) || baseLow.includes(".")) continue;
+    parentCounts.set(parent, (parentCounts.get(parent) || 0) + 1);
+  }
+  let bestParent = "";
+  let bestCount = 0;
+  for (const [parent, count] of parentCounts.entries()) {
+    if (count > bestCount) {
+      bestParent = parent;
+      bestCount = count;
+    }
+  }
+  if (bestCount >= 2 && bestCount * 2 >= unique.length) {
+    return path9.posix.basename(bestParent);
+  }
+  return "";
+}
+function getModuleDir() {
+  return path9.dirname(fileURLToPath(import.meta.url));
+}
+function loadDashboardHtml() {
+  const overridePath = (process.env.AGY_RECALL_DASHBOARD_HTML || process.env.AGY_MEMORY_DASHBOARD_HTML || "").trim();
+  if (overridePath && fs9.existsSync(overridePath)) {
+    return fs9.readFileSync(overridePath, "utf8");
+  }
+  const bundledPath = path9.resolve(getModuleDir(), "dashboard.html");
+  if (fs9.existsSync(bundledPath)) {
+    return fs9.readFileSync(bundledPath, "utf8");
+  }
+  throw new Error(`Dashboard HTML not found at ${bundledPath}. Run \`npm run build\` first.`);
+}
+function computeSnapshotMode(entryCount, totalBytes) {
+  if (entryCount === 0) return "empty";
+  return totalBytes <= INLINE_BOARD_BYTE_CAP ? "inline" : "index";
+}
+function isModelVisible(tool) {
+  const uiMeta = tool._meta?.ui;
+  if (!uiMeta || typeof uiMeta !== "object" || Array.isArray(uiMeta)) return true;
+  const vis = uiMeta.visibility;
+  if (!Array.isArray(vis) || vis.length === 0) return true;
+  return vis.includes("model");
+}
+function computeBaselineTokens(pluginRoot, toolDefs) {
+  let rulesBytes = 0;
+  try {
+    const rulesPath = path9.join(pluginRoot, "rules", "AGENTS.md");
+    if (fs9.existsSync(rulesPath)) {
+      rulesBytes = fs9.statSync(rulesPath).size;
+    }
+  } catch {
+    rulesBytes = 0;
+  }
+  let toolEagerConfig = {};
+  try {
+    const mcpCfgPath = path9.join(pluginRoot, "mcp_config.json");
+    if (fs9.existsSync(mcpCfgPath)) {
+      const cfg = JSON.parse(fs9.readFileSync(mcpCfgPath, "utf8"));
+      if (cfg?.mcpServers?.memory?.tools && typeof cfg.mcpServers.memory.tools === "object") {
+        toolEagerConfig = cfg.mcpServers.memory.tools;
+      }
+    }
+  } catch {
+    toolEagerConfig = {};
+  }
+  const eagerTools = [];
+  const lazyTools = [];
+  let eagerSchemaBytes = 0;
+  let lazySchemaBytes = 0;
+  for (const tool of toolDefs) {
+    if (!isModelVisible(tool)) continue;
+    const schemaBytes = Buffer.byteLength(
+      JSON.stringify({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema
+      }),
+      "utf8"
+    );
+    const isLazy = toolEagerConfig[tool.name]?.eager === false;
+    if (isLazy) {
+      lazyTools.push(tool.name);
+      lazySchemaBytes += schemaBytes;
+    } else {
+      eagerTools.push(tool.name);
+      eagerSchemaBytes += schemaBytes;
+    }
+  }
+  const rulesEstTokens = estimateTokens(rulesBytes);
+  const eagerSchemaEstTokens = estimateTokens(eagerSchemaBytes);
+  const lazySavedEstTokens = estimateTokens(lazySchemaBytes);
+  return {
+    rulesBytes,
+    rulesEstTokens,
+    eagerTools,
+    lazyTools,
+    eagerSchemaBytes,
+    eagerSchemaEstTokens,
+    lazySchemaBytes,
+    lazySavedEstTokens,
+    inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
+    inlineBoardCapEstTokens: estimateTokens(INLINE_BOARD_BYTE_CAP),
+    totalFixedEstTokens: rulesEstTokens + eagerSchemaEstTokens
+  };
+}
+function buildScopeLabel(scope, workspaces, customLabels) {
+  const sk = formatScopeKey(scope);
+  const custom = customLabels[sk];
+  if (custom && custom.trim()) return custom.trim();
+  if (scope.kind === "global") return "Global";
+  const commonParent = computeCommonWorkspaceParentLabel(workspaces);
+  if (commonParent) return commonParent;
+  const ws = workspaces.find(Boolean);
+  if (ws) {
+    const label = formatWorkspaceLabel(ws);
+    if (label) return label;
+  }
+  if (scope.kind === "project") return scope.projectId.slice(0, 8);
+  if (scope.kind === "cli_repo") {
+    return path9.posix.basename(path9.posix.dirname(scope.commonGitDir)) || "repo";
+  }
+  if (scope.kind === "cli_workspace") {
+    return path9.posix.basename(scope.root) || "workspace";
+  }
+  return "Unknown";
+}
+function collectDashboardState(opts = {}, toolDefs = []) {
+  const boardsHome = resolveBoardsHome(opts.boardsHome || "");
+  const customLabels = loadScopeLabels(boardsHome);
+  const { entries: catalog, clientCounts, coverageLabel } = loadMultiClientCatalog(opts.dataDir || "");
+  const pluginRoot = path9.resolve(getModuleDir(), "..");
+  let currentScopeObj = null;
+  let currentScope = "";
+  if (opts.conversationId && opts.conversationId.trim()) {
+    const ctx = resolveConversationContext({
+      conversationId: opts.conversationId.trim(),
+      overrideDataDir: opts.dataDir || "",
+      catalog
+    });
+    if (ctx.scopeKey.kind !== "unresolved") {
+      currentScopeObj = ctx.scopeKey;
+      currentScope = formatScopeKey(ctx.scopeKey);
+    }
+  }
+  const projectBuckets = /* @__PURE__ */ new Map();
+  const unresolvedBucket = {
+    sessionCount: 0,
+    latestUpdatedMs: 0,
+    sessions: []
+  };
+  const dirToScope = /* @__PURE__ */ new Map();
+  const registerScope = (scope, label) => {
+    if (scope.kind === "unresolved") return;
+    const keyStr = formatScopeKey(scope);
+    const dirName = path9.basename(scopeKeyToBoardDir(scope, boardsHome));
+    dirToScope.set(dirName, { scope, scopeKey: keyStr, label });
+  };
+  registerScope({ kind: "global" }, "Global");
+  for (const s of catalog) {
+    const preview = {
+      sessionId: s.sessionId,
+      shortId: s.shortId,
+      title: s.title || "(untitled)",
+      updatedMs: s.updatedMs,
+      client: s.client,
+      stepCount: s.stepCount
+    };
+    if (s.scopeKey.kind === "unresolved") {
+      unresolvedBucket.sessionCount += 1;
+      if (s.updatedMs > unresolvedBucket.latestUpdatedMs) unresolvedBucket.latestUpdatedMs = s.updatedMs;
+      unresolvedBucket.sessions.push(preview);
+      continue;
+    }
+    const sk = formatScopeKey(s.scopeKey);
+    let existing = projectBuckets.get(sk);
+    if (!existing) {
+      existing = {
+        scope: s.scopeKey,
+        workspaces: /* @__PURE__ */ new Set(),
+        sessionCount: 0,
+        latestUpdatedMs: 0,
+        sessions: []
+      };
+      projectBuckets.set(sk, existing);
+    }
+    existing.sessionCount += 1;
+    if (s.updatedMs > existing.latestUpdatedMs) existing.latestUpdatedMs = s.updatedMs;
+    existing.sessions.push(preview);
+    for (const w of s.workspaces) {
+      if (w) existing.workspaces.add(w);
+    }
+  }
+  const projects = [];
+  for (const [scopeKey, info] of projectBuckets.entries()) {
+    const wsList = [...info.workspaces];
+    const label = buildScopeLabel(info.scope, wsList, customLabels);
+    registerScope(info.scope, label);
+    const folderNames = [];
+    for (const w of wsList) {
+      const fn = formatWorkspaceLabel(w);
+      if (fn && !folderNames.includes(fn)) folderNames.push(fn);
+    }
+    const recentSessions = [...info.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8);
+    projects.push({
+      label,
+      scopeKey,
+      sessionCount: info.sessionCount,
+      latestUpdatedMs: info.latestUpdatedMs,
+      workspaces: folderNames,
+      hasCustomLabel: Boolean(customLabels[scopeKey]),
+      recentSessions
+    });
+  }
+  projects.sort((a, b) => b.latestUpdatedMs - a.latestUpdatedMs);
+  const topProjects = projects.slice(0, 20);
+  if (unresolvedBucket.sessionCount > 0) {
+    topProjects.push({
+      label: "Unscoped / Legacy IDE",
+      scopeKey: "unresolved",
+      sessionCount: unresolvedBucket.sessionCount,
+      latestUpdatedMs: unresolvedBucket.latestUpdatedMs,
+      workspaces: [],
+      hasCustomLabel: false,
+      recentSessions: [...unresolvedBucket.sessions].sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 8)
+    });
+  }
+  if (currentScopeObj) {
+    const currentBucket = projectBuckets.get(currentScope);
+    const currentWsList = currentBucket ? [...currentBucket.workspaces] : [];
+    registerScope(currentScopeObj, buildScopeLabel(currentScopeObj, currentWsList, customLabels));
+  }
+  const boards = [];
+  const seenDirs = /* @__PURE__ */ new Set();
+  const boardsRoot = path9.join(boardsHome, "boards");
+  const addBoardForScope = (scope, label) => {
+    if (scope.kind === "unresolved") return;
+    const boardDir = scopeKeyToBoardDir(scope, boardsHome);
+    const dirName = path9.basename(boardDir);
+    if (seenDirs.has(dirName)) return;
+    seenDirs.add(dirName);
+    const now = Date.now();
+    const scopeKey = formatScopeKey(scope);
+    const rawEntries = loadBoardEntries(scope, boardsHome);
+    const mappedEntries = rawEntries.map((e) => {
+      const bytes = Buffer.byteLength(e.body, "utf8");
+      const isExpired = isBoardEntryExpired(e, now);
+      return {
+        key: e.key,
+        title: e.title,
+        body: e.body,
+        revision: e.revision,
+        updatedAt: e.updatedAt,
+        ...e.expiresAt !== void 0 ? { expiresAt: e.expiresAt } : {},
+        isExpired,
+        bytes,
+        estTokens: estimateTokens(bytes),
+        ...e.source ? { source: e.source } : {},
+        filePath: e.filePath,
+        scopeKey,
+        scopeLabel: label
+      };
+    });
+    const activeEntries = mappedEntries.filter((e) => !e.isExpired);
+    const expiredCount = mappedEntries.length - activeEntries.length;
+    const totalBytes = activeEntries.reduce((acc, e) => acc + e.bytes, 0);
+    boards.push({
+      scopeKey,
+      label,
+      dirName,
+      editable: parseExplicitScopeKey(scopeKey) !== null,
+      entryCount: mappedEntries.length,
+      expiredCount,
+      totalBytes,
+      estTokens: estimateTokens(totalBytes),
+      snapshotMode: computeSnapshotMode(activeEntries.length, totalBytes),
+      entries: mappedEntries
+    });
+  };
+  addBoardForScope({ kind: "global" }, "Global");
+  if (currentScopeObj && currentScopeObj.kind !== "global") {
+    const known = dirToScope.get(path9.basename(scopeKeyToBoardDir(currentScopeObj, boardsHome)));
+    addBoardForScope(currentScopeObj, known?.label || buildScopeLabel(currentScopeObj, [], customLabels));
+  }
+  try {
+    if (fs9.existsSync(boardsRoot)) {
+      const dirNames = fs9.readdirSync(boardsRoot).sort();
+      for (const dirName of dirNames) {
+        if (seenDirs.has(dirName) || dirName.startsWith(".")) continue;
+        const fullDir = path9.join(boardsRoot, dirName);
+        try {
+          if (!fs9.statSync(fullDir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        const mapped = dirToScope.get(dirName);
+        if (mapped) {
+          addBoardForScope(mapped.scope, mapped.label);
+        }
+      }
+    }
+  } catch {
+  }
+  boards.sort((a, b) => {
+    if (a.scopeKey === "global") return -1;
+    if (b.scopeKey === "global") return 1;
+    if (currentScope && a.scopeKey === currentScope) return -1;
+    if (currentScope && b.scopeKey === currentScope) return 1;
+    if (b.entryCount !== a.entryCount) return b.entryCount - a.entryCount;
+    return a.label.localeCompare(b.label);
+  });
+  const totalEntries = boards.reduce((acc, b) => acc + b.entryCount, 0);
+  const totalExpiredEntries = boards.reduce((acc, b) => acc + b.expiredCount, 0);
+  const events = readTelemetryEvents(boardsHome, 500);
+  const summary = summarizeTelemetry(events);
+  const savedPlaybooks = [];
+  const scopeLabelMap = /* @__PURE__ */ new Map();
+  scopeLabelMap.set("global", "Global");
+  for (const p of projects) {
+    scopeLabelMap.set(p.scopeKey, p.label);
+  }
+  for (const b of boards) {
+    if (!scopeLabelMap.has(b.scopeKey)) scopeLabelMap.set(b.scopeKey, b.label);
+    for (const e of b.entries) {
+      if (!e.isExpired && e.key.startsWith("playbook-")) {
+        savedPlaybooks.push(e);
+      }
+    }
+  }
+  const savedPlaybookKeys = new Set(savedPlaybooks.map((e) => e.key));
+  const { candidates: playbookCandidates, totalCandidates, dismissedCount } = minePlaybookCandidates({
+    catalog,
+    scopeLabels: scopeLabelMap,
+    savedPlaybookKeys,
+    boardsHome
+  });
+  return {
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    boardsHome,
+    currentScope,
+    inlineBoardCapBytes: INLINE_BOARD_BYTE_CAP,
+    totalEntries,
+    totalExpiredEntries,
+    boards,
+    playbooks: {
+      saved: savedPlaybooks,
+      candidates: playbookCandidates,
+      totalCandidates,
+      dismissedCount
+    },
+    archive: {
+      totalSessions: catalog.length,
+      clientCounts,
+      coverageLabel,
+      projects: topProjects
+    },
+    backends: {
+      nodeVersion: process.version,
+      sqliteBackend: getNodeSqliteCtor() ? "node:sqlite" : "sqlite3 / fallback",
+      rgAvailable: probeRgAvailable(),
+      ftsIndex: getFtsIndexStats(boardsHome)
+    },
+    baselineTokens: computeBaselineTokens(pluginRoot, toolDefs),
+    telemetry: {
+      ...summary,
+      recentEvents: [...events].reverse().slice(0, 80)
+    }
+  };
+}
+
+// src/tools.ts
+import { performance } from "node:perf_hooks";
+
 // src/search.ts
+import { execFileSync as execFileSync4 } from "node:child_process";
+import fs10 from "node:fs";
 var RG_CANDIDATES2 = process.platform === "win32" ? ["rg", "rg.exe"] : ["rg", "/usr/bin/rg", "/usr/local/bin/rg", "/opt/homebrew/bin/rg"];
 var VALID_SCOPES = /* @__PURE__ */ new Set(["all", "user", "assistant", "artifacts", "swarm"]);
 var VALID_SEARCH_MODES = /* @__PURE__ */ new Set(["text", "bm25", "file_history", "error_history"]);
@@ -4649,8 +4847,8 @@ function collectEligibleRgFiles(entries, scope) {
       let fullCoversCompact = false;
       if (entry.paths.transcriptFullPath) {
         try {
-          const fullSize = fs9.statSync(entry.paths.transcriptFullPath).size;
-          const compactSize = fs9.statSync(entry.paths.transcriptPath).size;
+          const fullSize = fs10.statSync(entry.paths.transcriptFullPath).size;
+          const compactSize = fs10.statSync(entry.paths.transcriptPath).size;
           fullCoversCompact = fullSize > 0 && fullSize >= compactSize;
         } catch {
           fullCoversCompact = false;
@@ -4660,7 +4858,7 @@ function collectEligibleRgFiles(entries, scope) {
         registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
       } else {
         registerFile(entry.paths.transcriptPath, entry.canonicalId);
-        if (entry.paths.transcriptFullPath && fs9.existsSync(entry.paths.transcriptFullPath)) {
+        if (entry.paths.transcriptFullPath && fs10.existsSync(entry.paths.transcriptFullPath)) {
           registerFile(entry.paths.transcriptFullPath, entry.canonicalId);
         }
       }
@@ -4671,7 +4869,7 @@ function collectEligibleRgFiles(entries, scope) {
         registerFile(art.path, entry.canonicalId);
       }
     }
-    if (wantSwarm && entry.hasSwarm && entry.paths.swarmBoardPath && fs9.existsSync(entry.paths.swarmBoardPath)) {
+    if (wantSwarm && entry.hasSwarm && entry.paths.swarmBoardPath && fs10.existsSync(entry.paths.swarmBoardPath)) {
       registerFile(entry.paths.swarmBoardPath, entry.canonicalId);
     }
   }
@@ -5483,6 +5681,26 @@ var TOOL_DEFINITIONS = [
       type: "object",
       properties: {}
     }
+  },
+  {
+    name: "dashboard_dismiss_playbook",
+    description: "App-only: dismiss one or more mined playbook candidates so they do not reappear in Suggestions.",
+    annotations: {
+      title: "Dashboard Dismiss Playbook",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        candidateId: { type: "string", minLength: 1 },
+        candidateIds: { type: "array", items: { type: "string", minLength: 1 } },
+        dismissAll: { type: "boolean", default: false }
+      }
+    }
   }
 ];
 function asString(v) {
@@ -5903,6 +6121,67 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
         structuredContent: { ok: true, prunedCount: pruned.prunedCount, message: msg, state }
       };
     }
+    case "dashboard_dismiss_playbook": {
+      const dismissAllFlag = parseStrictBool(args.dismissAll, "dismissAll");
+      if (dismissAllFlag.error) {
+        const state2 = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        return {
+          text: dismissAllFlag.error,
+          isError: true,
+          structuredContent: { ok: false, message: dismissAllFlag.error, state: state2 }
+        };
+      }
+      if (dismissAllFlag.value) {
+        const { entries: catalog } = loadMultiClientCatalog(dataDir);
+        const currentState = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        const savedPlaybookKeys = new Set(currentState.playbooks.saved.map((e) => e.key));
+        const allMined = minePlaybookCandidates({
+          catalog,
+          scopeLabels: /* @__PURE__ */ new Map(),
+          savedPlaybookKeys,
+          boardsHome,
+          maxCandidates: Number.MAX_SAFE_INTEGER
+        });
+        const allIds = allMined.candidates.map((c) => c.id);
+        if (allIds.length > 0) {
+          dismissPlaybookCandidates(allIds, boardsHome);
+        }
+        const state2 = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        const msg2 = allIds.length > 0 ? `Dismissed all ${allIds.length} playbook candidate(s).` : "No pending playbook candidates to dismiss.";
+        return {
+          text: msg2,
+          isError: false,
+          structuredContent: { ok: true, message: msg2, state: state2 }
+        };
+      }
+      const ids = [];
+      if (Array.isArray(args.candidateIds)) {
+        for (const item of args.candidateIds) {
+          const id = asString(item).trim();
+          if (id) ids.push(id);
+        }
+      }
+      const singleId = asString(args.candidateId).trim();
+      if (singleId) ids.push(singleId);
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        const msg2 = "Error: candidateId, candidateIds, or dismissAll=true is required.";
+        const state2 = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+        return {
+          text: msg2,
+          isError: true,
+          structuredContent: { ok: false, message: msg2, state: state2 }
+        };
+      }
+      dismissPlaybookCandidates(uniqueIds, boardsHome);
+      const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
+      const msg = `Dismissed ${uniqueIds.length} playbook candidate(s).`;
+      return {
+        text: msg,
+        isError: false,
+        structuredContent: { ok: true, message: msg, state }
+      };
+    }
     default:
       return { text: `Error: Unknown tool: ${name}`, isError: true };
   }
@@ -5911,7 +6190,7 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
 // src/mcp-server.ts
 var SERVER_INFO = {
   name: "agy-recall",
-  version: "0.1.0"
+  version: "0.2.0"
 };
 var SUPPORTED_PROTOCOL_VERSIONS = /* @__PURE__ */ new Set([
   "2024-11-05",

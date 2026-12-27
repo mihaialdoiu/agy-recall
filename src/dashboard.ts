@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isBoardEntryExpired, loadBoardEntries } from "./board.js";
 import { getFtsIndexStats, type FtsIndexStats } from "./fts-index.js";
+import { minePlaybookCandidates, type PlaybookCandidate } from "./playbooks.js";
 import {
   formatScopeKey,
   getNodeSqliteCtor,
@@ -249,6 +250,12 @@ export interface DashboardState {
   totalEntries: number;
   totalExpiredEntries: number;
   boards: DashboardBoardSummary[];
+  playbooks: {
+    saved: DashboardBoardEntry[];
+    candidates: PlaybookCandidate[];
+    totalCandidates: number;
+    dismissedCount: number;
+  };
   archive: {
     totalSessions: number;
     clientCounts: Record<string, number>;
@@ -622,6 +629,28 @@ export function collectDashboardState(
   const events = readTelemetryEvents(boardsHome, 500);
   const summary = summarizeTelemetry(events);
 
+  const savedPlaybooks: DashboardBoardEntry[] = [];
+  const scopeLabelMap = new Map<string, string>();
+  scopeLabelMap.set("global", "Global");
+  for (const p of projects) {
+    scopeLabelMap.set(p.scopeKey, p.label);
+  }
+  for (const b of boards) {
+    if (!scopeLabelMap.has(b.scopeKey)) scopeLabelMap.set(b.scopeKey, b.label);
+    for (const e of b.entries) {
+      if (!e.isExpired && e.key.startsWith("playbook-")) {
+        savedPlaybooks.push(e);
+      }
+    }
+  }
+  const savedPlaybookKeys = new Set(savedPlaybooks.map((e) => e.key));
+  const { candidates: playbookCandidates, totalCandidates, dismissedCount } = minePlaybookCandidates({
+    catalog,
+    scopeLabels: scopeLabelMap,
+    savedPlaybookKeys,
+    boardsHome,
+  });
+
   return {
     generatedAt: new Date().toISOString(),
     boardsHome,
@@ -630,6 +659,12 @@ export function collectDashboardState(
     totalEntries,
     totalExpiredEntries,
     boards,
+    playbooks: {
+      saved: savedPlaybooks,
+      candidates: playbookCandidates,
+      totalCandidates,
+      dismissedCount,
+    },
     archive: {
       totalSessions: catalog.length,
       clientCounts,

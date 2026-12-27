@@ -1,6 +1,6 @@
 {
   "name": "agy-recall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Project Blackboard, Verbatim Session Archive, and In-Antigravity Memory Dashboard MCP plugin for Google Antigravity (App, CLI, and IDE).",
   "type": "module",
   "author": "Mihai Aldoiu",
