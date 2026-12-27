@@ -107,6 +107,49 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+}
+
+.live-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fg-tertiary);
+  flex: none;
+}
+
+.live-dot.is-active {
+  background: var(--fg-success);
+  animation: live-pulse 2s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot.is-active {
+    animation: none;
+  }
+}
+
+.live-select {
+  border: none;
+  background: transparent;
+  padding: 3px 2px;
+  font-size: 11px;
+  font-weight: 500;
 }
 
 button, input, select, textarea {
@@ -258,6 +301,19 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.kpi-card.is-savings {
+  background: var(--bg-success);
+  border-color: var(--fg-success);
+}
+
+.kpi-card.is-savings .kpi-label {
+  color: var(--fg-success);
+}
+
+.kpi-card.is-savings .kpi-value {
+  color: var(--fg-success);
 }
 
 .kpi-label {

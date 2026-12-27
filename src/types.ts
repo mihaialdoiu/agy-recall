@@ -15,6 +15,7 @@ export type ScopeKey =
 export interface ToolResult {
   text: string;
   isError: boolean;
+  rawBytes?: number;
   structuredContent?: Record<string, unknown>;
 }
 

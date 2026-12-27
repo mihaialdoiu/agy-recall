@@ -12,6 +12,7 @@ import {
   listSessionArtifactFiles,
   loadMultiClientCatalog,
   matchesSessionId,
+  measureSessionRawBytes,
   normalizeFsPath,
   parseQueryTokens,
   resolveConversationContext,
@@ -526,6 +527,25 @@ export interface SearchSessionsOptions {
   maxScanMs?: number;
 }
 
+function attachMatchedRawBytes(result: ToolResult, eligible: SessionEntry[]): ToolResult {
+  if (result.isError || !result.text) return result;
+  const byId = new Map<string, SessionEntry>();
+  for (const s of eligible) byId.set(s.sessionId, s);
+  const matchedIds = new Set<string>();
+  const re = /^ID:\s+(\S+)\s*$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(result.text)) !== null) {
+    if (m[1]) matchedIds.add(m[1]);
+  }
+  if (matchedIds.size === 0) return result;
+  let totalRaw = 0;
+  for (const id of matchedIds) {
+    const entry = byId.get(id);
+    if (entry) totalRaw += measureSessionRawBytes(entry, false);
+  }
+  return totalRaw > 0 ? { ...result, rawBytes: totalRaw } : result;
+}
+
 export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResult {
   const {
     dataDir = "",
@@ -625,26 +645,32 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
   }
 
   if (safeMode === "file_history") {
-    return runFileHistorySearch({
+    return attachMatchedRawBytes(
+      runFileHistorySearch({
+        eligible,
+        query,
+        coverageLabel,
+        maxSessions: safeMaxSessions,
+        maxChars: safeMaxChars,
+        maxScanBytes,
+        maxScanMs,
+      }),
       eligible,
-      query,
-      coverageLabel,
-      maxSessions: safeMaxSessions,
-      maxChars: safeMaxChars,
-      maxScanBytes,
-      maxScanMs,
-    });
+    );
   }
   if (safeMode === "error_history") {
-    return runErrorHistorySearch({
+    return attachMatchedRawBytes(
+      runErrorHistorySearch({
+        eligible,
+        query,
+        coverageLabel,
+        maxSessions: safeMaxSessions,
+        maxChars: safeMaxChars,
+        maxScanBytes,
+        maxScanMs,
+      }),
       eligible,
-      query,
-      coverageLabel,
-      maxSessions: safeMaxSessions,
-      maxChars: safeMaxChars,
-      maxScanBytes,
-      maxScanMs,
-    });
+    );
   }
 
   if (safeMode === "bm25" && String(query || "").trim()) {
@@ -669,7 +695,7 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
       maxScanBytes,
       maxScanMs,
     });
-    if (bm25Res) return bm25Res;
+    if (bm25Res) return attachMatchedRawBytes(bm25Res, eligible);
   }
 
   if (!String(query || "").trim()) {
@@ -815,7 +841,15 @@ export function searchSessionsResult(opts: SearchSessionsOptions = {}): ToolResu
     }
   }
 
-  return { text: truncateUtf8(lines.join("\n"), safeMaxChars), isError: false };
+  let totalRawBytes = 0;
+  for (const r of top) {
+    totalRawBytes += measureSessionRawBytes(r.entry, false);
+  }
+  return {
+    text: truncateUtf8(lines.join("\n"), safeMaxChars),
+    isError: false,
+    ...(totalRawBytes > 0 ? { rawBytes: totalRawBytes } : {}),
+  };
 }
 
 export function searchSessionsFormatted(opts: SearchSessionsOptions = {}): string {

@@ -10,6 +10,7 @@ import { getFtsIndexStats } from "../src/fts-index.js";
 import { searchSessionsResult } from "../src/search.js";
 import { renderBoardSnapshotSection } from "../src/snapshot.js";
 import {
+  BLACKBOARD_HIT_SAVED_TOKENS,
   clearTelemetryEvents,
   estimateTokens,
   readTelemetryEvents,
@@ -706,4 +707,136 @@ test("blackboard ttlDays/expiresAt hides expired handoffs and prunes them cleanl
     assert.equal(pruneSc.prunedCount, 1);
     assert.equal(pruneSc.state.totalEntries, 1);
     assert.equal(pruneSc.state.totalExpiredEntries, 0);
+  }));
+
+test("telemetry summarizes savings for new and legacy events and records rawBytes on search/read hits", () =>
+  withTempDir((tmpDir) => {
+    const now = Date.now();
+    const mkIso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    // New-style archive event with explicit rawBytes + savedEstTokens
+    recordTelemetryEvent(
+      {
+        ts: mkIso(-2000),
+        kind: "tool",
+        name: "read_session",
+        scope: "session:abcd1234",
+        durationMs: 14,
+        bytes: 800,
+        estTokens: 200,
+        rawBytes: 40_000,
+        savedEstTokens: 9_800,
+        isError: false,
+      },
+      tmpDir,
+    );
+    // Legacy SessionStart without savedEstTokens (entryCount > 0 -> fallback credit)
+    recordTelemetryEvent(
+      {
+        ts: mkIso(-1500),
+        kind: "hook",
+        name: "SessionStart",
+        scope: "project/demo",
+        durationMs: 9,
+        bytes: 400,
+        estTokens: 100,
+        isError: false,
+        boardMode: "inline",
+        entryCount: 3,
+      },
+      tmpDir,
+    );
+    // Legacy board_read with active payload (>120 bytes)
+    recordTelemetryEvent(
+      {
+        ts: mkIso(-1000),
+        kind: "tool",
+        name: "board_read",
+        scope: "project/demo",
+        durationMs: 6,
+        bytes: 500,
+        estTokens: 125,
+        isError: false,
+      },
+      tmpDir,
+    );
+    // Old event outside 24h window should count toward total, not today
+    recordTelemetryEvent(
+      {
+        ts: mkIso(-3 * 86_400_000),
+        kind: "tool",
+        name: "search_sessions",
+        scope: "all-scopes",
+        durationMs: 18,
+        bytes: 400,
+        estTokens: 100,
+        rawBytes: 8_000,
+        savedEstTokens: 1_900,
+        isError: false,
+      },
+      tmpDir,
+    );
+
+    const events = readTelemetryEvents(tmpDir, 50);
+    const summary = summarizeTelemetry(events, now);
+    assert.equal(summary.totalRawBytes, 48_000);
+    assert.equal(summary.totalHits, 4);
+    assert.equal(summary.todayHits, 3);
+    assert.equal(summary.savingsBreakdown.archiveHitCount, 2);
+    assert.equal(summary.savingsBreakdown.archiveSentTokens, 300);
+    assert.equal(summary.savingsBreakdown.archiveRawBytes, 48_000);
+    assert.equal(summary.savingsBreakdown.archiveDistillationTokens, 11_700);
+    assert.equal(summary.savingsBreakdown.blackboardHitCount, 2);
+    assert.equal(summary.savingsBreakdown.blackboardHitTokens, BLACKBOARD_HIT_SAVED_TOKENS * 2);
+    assert.equal(summary.totalSavedEstTokens, 11_700 + BLACKBOARD_HIT_SAVED_TOKENS * 2);
+    assert.equal(summary.todaySavedEstTokens, 9_800 + BLACKBOARD_HIT_SAVED_TOKENS * 2);
+
+    // End-to-end: create a large synthetic session transcript and hit it via search_sessions & read_session
+    const dataDir = path.join(tmpDir, "data");
+    const boardsHome = path.join(tmpDir, "boards-home");
+    const sid = "11111111-2222-3333-4444-555555555555";
+    const sysDir = path.join(dataDir, "brain", sid, ".system_generated", "logs");
+    fs.mkdirSync(sysDir, { recursive: true });
+    const filler = "x".repeat(6000);
+    const transcriptLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: mkIso(-60_000),
+        content: `Find the specialtoken123 configuration details. ${filler}`,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: mkIso(-50_000),
+        content: `Found specialtoken123 in config.json. ${filler}`,
+      }),
+    ];
+    const transcriptPath = path.join(sysDir, "transcript.jsonl");
+    fs.writeFileSync(transcriptPath, `${transcriptLines.join("\n")}\n`, "utf8");
+    const expectedRawBytes = fs.statSync(transcriptPath).size;
+    assert.ok(expectedRawBytes > 10_000);
+
+    const searchRes = executeToolResult(
+      "search_sessions",
+      { query: "specialtoken123", allScopes: true },
+      { dataDir, boardsHome },
+    );
+    assert.equal(searchRes.isError, false);
+    assert.equal(searchRes.rawBytes, expectedRawBytes);
+
+    const readRes = executeToolResult(
+      "read_session",
+      { sessionId: sid, mode: "digest" },
+      { dataDir, boardsHome },
+    );
+    assert.equal(readRes.isError, false);
+    assert.equal(readRes.rawBytes, expectedRawBytes);
+
+    const recorded = readTelemetryEvents(boardsHome, 20);
+    assert.equal(recorded.length, 2);
+    for (const ev of recorded) {
+      assert.equal(ev.rawBytes, expectedRawBytes);
+      assert.ok((ev.savedEstTokens ?? 0) > 0);
+    }
   }));

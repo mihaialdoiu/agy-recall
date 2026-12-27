@@ -5,6 +5,7 @@ import { resolveBoardsHome } from "./scope.js";
 
 const MAX_TELEMETRY_FILE_BYTES = 2 * 1024 * 1024;
 const KEEP_LINES_ON_ROTATE = 2000;
+export const BLACKBOARD_HIT_SAVED_TOKENS = 2000;
 
 export interface TelemetryEvent {
   ts: string;
@@ -14,6 +15,8 @@ export interface TelemetryEvent {
   durationMs: number;
   bytes: number;
   estTokens: number;
+  rawBytes?: number;
+  savedEstTokens?: number;
   isError: boolean;
   incomplete?: boolean;
   boardMode?: string;
@@ -38,10 +41,20 @@ export interface ToolTelemetrySummary {
   errors: number;
 }
 
+export interface SavingsBreakdown {
+  archiveHitCount: number;
+  archiveSentTokens: number;
+  archiveDistillationTokens: number;
+  archiveRawBytes: number;
+  blackboardHitCount: number;
+  blackboardHitTokens: number;
+}
+
 export interface DailyTelemetrySummary {
   date: string;
   calls: number;
   estTokens: number;
+  savedEstTokens: number;
 }
 
 export interface TelemetrySummary {
@@ -54,6 +67,12 @@ export interface TelemetrySummary {
   hookEstTokens: number;
   toolEstTokens: number;
   todayEstTokens: number;
+  totalSavedEstTokens: number;
+  todaySavedEstTokens: number;
+  totalHits: number;
+  todayHits: number;
+  totalRawBytes: number;
+  savingsBreakdown: SavingsBreakdown;
   hookLatency: LatencyStats;
   toolLatency: LatencyStats;
   byTool: ToolTelemetrySummary[];
@@ -158,6 +177,12 @@ export function readTelemetryEvents(boardsHome = "", limit = 500): TelemetryEven
         durationMs: Number.isFinite(Number(parsed.durationMs)) ? Number(parsed.durationMs) : 0,
         bytes: Number.isFinite(Number(parsed.bytes)) ? Number(parsed.bytes) : 0,
         estTokens: Number.isFinite(Number(parsed.estTokens)) ? Number(parsed.estTokens) : 0,
+        ...(typeof parsed.rawBytes === "number" && Number.isFinite(parsed.rawBytes) && parsed.rawBytes >= 0
+          ? { rawBytes: parsed.rawBytes }
+          : {}),
+        ...(typeof parsed.savedEstTokens === "number" && Number.isFinite(parsed.savedEstTokens) && parsed.savedEstTokens >= 0
+          ? { savedEstTokens: parsed.savedEstTokens }
+          : {}),
         isError: Boolean(parsed.isError),
         ...(parsed.incomplete !== undefined ? { incomplete: Boolean(parsed.incomplete) } : {}),
         ...(typeof parsed.boardMode === "string" ? { boardMode: parsed.boardMode } : {}),
@@ -215,14 +240,14 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     string,
     { durations: number[]; totalEstTokens: number; errors: number }
   >();
-  const dayBuckets = new Map<string, { calls: number; estTokens: number }>();
+  const dayBuckets = new Map<string, { calls: number; estTokens: number; savedEstTokens: number }>();
 
   const dayKeys: string[] = [];
   for (let i = 6; i >= 0; i -= 1) {
     const d = new Date(now - i * 24 * 3600 * 1000);
     const key = d.toISOString().slice(0, 10);
     dayKeys.push(key);
-    dayBuckets.set(key, { calls: 0, estTokens: 0 });
+    dayBuckets.set(key, { calls: 0, estTokens: 0, savedEstTokens: 0 });
   }
   const todayKey = dayKeys[dayKeys.length - 1] ?? "";
   const cutoff24h = now - 24 * 3600 * 1000;
@@ -230,6 +255,17 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
   let hookEstTokens = 0;
   let toolEstTokens = 0;
   let todayEstTokens = 0;
+  let totalSavedEstTokens = 0;
+  let todaySavedEstTokens = 0;
+  let totalHits = 0;
+  let todayHits = 0;
+  let totalRawBytes = 0;
+  let archiveHitCount = 0;
+  let archiveSentTokens = 0;
+  let archiveDistillationTokens = 0;
+  let archiveRawBytes = 0;
+  let blackboardHitCount = 0;
+  let blackboardHitTokens = 0;
   let errorCount = 0;
   let incompleteCount = 0;
 
@@ -245,6 +281,48 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
       toolEstTokens += ev.estTokens;
     }
 
+    const isArchiveHit =
+      !ev.isError &&
+      (ev.name === "search_sessions" || ev.name === "read_session") &&
+      typeof ev.rawBytes === "number" &&
+      ev.rawBytes > 0;
+    if (isArchiveHit) {
+      archiveHitCount += 1;
+      archiveSentTokens += ev.estTokens;
+    }
+
+    if (typeof ev.rawBytes === "number" && ev.rawBytes > 0) {
+      totalRawBytes += ev.rawBytes;
+      archiveRawBytes += ev.rawBytes;
+    }
+
+    let saved = 0;
+    let isBlackboardHit = false;
+    if (typeof ev.savedEstTokens === "number" && ev.savedEstTokens >= 0) {
+      saved = ev.savedEstTokens;
+      if (ev.name === "search_sessions" || ev.name === "read_session") {
+        archiveDistillationTokens += saved;
+      } else if ((ev.name === "SessionStart" || ev.name === "board_read") && saved > 0) {
+        isBlackboardHit = true;
+        blackboardHitCount += 1;
+        blackboardHitTokens += saved;
+      }
+    } else if (ev.name === "SessionStart" && !ev.isError && (ev.entryCount ?? 0) > 0) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    } else if (ev.name === "board_read" && !ev.isError && ev.bytes > 120) {
+      saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
+      blackboardHitCount += 1;
+      blackboardHitTokens += saved;
+    }
+
+    const isHit = isArchiveHit || isBlackboardHit;
+    if (isHit) totalHits += 1;
+    totalSavedEstTokens += saved;
+
     const bucket = toolBuckets.get(ev.name) || { durations: [], totalEstTokens: 0, errors: 0 };
     bucket.durations.push(ev.durationMs);
     bucket.totalEstTokens += ev.estTokens;
@@ -254,6 +332,8 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     const parsedTs = Date.parse(ev.ts);
     if (!Number.isNaN(parsedTs) && parsedTs >= cutoff24h) {
       todayEstTokens += ev.estTokens;
+      todaySavedEstTokens += saved;
+      if (isHit) todayHits += 1;
     }
 
     const dateKey = ev.ts.slice(0, 10);
@@ -261,8 +341,9 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     if (dayBucket) {
       dayBucket.calls += 1;
       dayBucket.estTokens += ev.estTokens;
+      dayBucket.savedEstTokens += saved;
     } else if (dateKey === todayKey) {
-      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens });
+      dayBuckets.set(dateKey, { calls: 1, estTokens: ev.estTokens, savedEstTokens: saved });
     }
   }
 
@@ -281,8 +362,8 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     .sort((a, b) => b.totalEstTokens - a.totalEstTokens || b.count - a.count);
 
   const byDay: DailyTelemetrySummary[] = dayKeys.map((date) => {
-    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0 };
-    return { date, calls: b.calls, estTokens: b.estTokens };
+    const b = dayBuckets.get(date) || { calls: 0, estTokens: 0, savedEstTokens: 0 };
+    return { date, calls: b.calls, estTokens: b.estTokens, savedEstTokens: b.savedEstTokens };
   });
 
   return {
@@ -295,6 +376,19 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     hookEstTokens,
     toolEstTokens,
     todayEstTokens,
+    totalSavedEstTokens,
+    todaySavedEstTokens,
+    totalHits,
+    todayHits,
+    totalRawBytes,
+    savingsBreakdown: {
+      archiveHitCount,
+      archiveSentTokens,
+      archiveDistillationTokens,
+      archiveRawBytes,
+      blackboardHitCount,
+      blackboardHitTokens,
+    },
     hookLatency: computeLatencyStats(hookDurations),
     toolLatency: computeLatencyStats(toolDurations),
     byTool,

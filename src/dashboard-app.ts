@@ -85,11 +85,22 @@ interface TelemetryEventView {
   durationMs: number;
   bytes: number;
   estTokens: number;
+  rawBytes?: number;
+  savedEstTokens?: number;
   isError: boolean;
   incomplete?: boolean;
   boardMode?: string;
   entryCount?: number;
   queryPreview?: string;
+}
+
+interface SavingsBreakdownView {
+  archiveHitCount?: number;
+  archiveSentTokens?: number;
+  archiveDistillationTokens: number;
+  archiveRawBytes: number;
+  blackboardHitCount: number;
+  blackboardHitTokens: number;
 }
 
 interface DashboardStateView {
@@ -135,6 +146,12 @@ interface DashboardStateView {
     hookEstTokens: number;
     toolEstTokens: number;
     todayEstTokens: number;
+    totalSavedEstTokens?: number;
+    todaySavedEstTokens?: number;
+    totalHits?: number;
+    todayHits?: number;
+    totalRawBytes?: number;
+    savingsBreakdown?: SavingsBreakdownView;
     hookLatency: LatencyStatsView;
     toolLatency: LatencyStatsView;
     byTool: Array<{
@@ -145,7 +162,7 @@ interface DashboardStateView {
       totalEstTokens: number;
       errors: number;
     }>;
-    byDay: Array<{ date: string; calls: number; estTokens: number }>;
+    byDay: Array<{ date: string; calls: number; estTokens: number; savedEstTokens?: number }>;
     recentEvents: TelemetryEventView[];
   };
 }
@@ -167,6 +184,34 @@ const TAB_DEFS: Array<{ id: TabId; label: string }> = [
   { id: "archive", label: "Archive & Search" },
 ];
 
+const LIVE_INTERVAL_KEY = "agy-recall:live-ms";
+
+const LIVE_INTERVAL_OPTIONS: Array<{ ms: number; label: string }> = [
+  { ms: 5000, label: "Live: 5s" },
+  { ms: 10000, label: "Live: 10s" },
+  { ms: 30000, label: "Live: 30s" },
+  { ms: 0, label: "Live: Off" },
+];
+
+function readStorageNumber(key: string, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null || raw.trim() === "") return fallback;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 0 ? num : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorageNumber(key: string, value: number): void {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    // Ignore storage restriction inside sandboxed iframes
+  }
+}
+
 let state: DashboardStateView | null = null;
 let activeTab: TabId = "overview";
 let selectedScopeFilter = "all";
@@ -174,7 +219,13 @@ let memoryQuery = "";
 let statusBanner: { kind: "ok" | "err" | "warn"; text: string } | null = null;
 let lastSearchResult: SearchPlaygroundResult | null = null;
 let isBusy = false;
+let isSilentRefreshing = false;
 let currentConversationId = "";
+let liveIntervalMs = readStorageNumber(LIVE_INTERVAL_KEY, 10000);
+if (!LIVE_INTERVAL_OPTIONS.some((o) => o.ms === liveIntervalMs)) {
+  liveIntervalMs = 10000;
+}
+let liveTimerId: number | null = null;
 
 let deleteTarget: { scopeKey: string; key: string; expectedRevision: string } | null = null;
 let editingEntry: { scopeKey: string; key: string; expectedRevision: string } | null = null;
@@ -212,7 +263,17 @@ function fmtNum(n: number): string {
 
 function fmtBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtUsd(tokens: number, ratePer1M: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(ratePer1M) || ratePer1M <= 0) {
+    return "$0.00";
+  }
+  const usd = (tokens / 1_000_000) * ratePer1M;
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
 }
 
 function fmtRelative(ms: number): string {
@@ -245,6 +306,8 @@ function setBanner(kind: "ok" | "err" | "warn", text: string): void {
 function buildAppShell(): {
   root: HTMLElement;
   subtitle: HTMLElement;
+  liveDot: HTMLElement;
+  liveSelect: HTMLSelectElement;
   refreshBtn: HTMLButtonElement;
   tabButtons: Map<TabId, HTMLButtonElement>;
   tabPanels: Map<TabId, HTMLElement>;
@@ -276,6 +339,24 @@ function buildAppShell(): {
   const root = el("div", { class: "app" });
 
   const subtitle = el("span", { class: "brand-subtitle" }, ["Loading shared memory state..."]);
+  const liveDot = el("span", {
+    class: `live-dot${liveIntervalMs > 0 ? " is-active" : ""}`,
+    "aria-hidden": "true",
+  });
+  const liveSelect = el("select", {
+    class: "select live-select",
+    "aria-label": "Auto-refresh interval",
+    title: "Auto-refresh dashboard telemetry",
+  }, LIVE_INTERVAL_OPTIONS.map((opt) =>
+    el("option", { value: String(opt.ms), selected: opt.ms === liveIntervalMs }, [opt.label]),
+  ));
+  liveSelect.addEventListener("change", () => {
+    const nextMs = Number(liveSelect.value);
+    liveIntervalMs = Number.isFinite(nextMs) && nextMs >= 0 ? nextMs : 0;
+    writeStorageNumber(LIVE_INTERVAL_KEY, liveIntervalMs);
+    syncLiveTimer();
+  });
+  const liveControl = el("div", { class: "live-control" }, [liveDot, liveSelect]);
   const refreshBtn = el("button", { type: "button", class: "btn btn-sm" }, ["Refresh"]);
   const newBtn = el("button", { type: "button", class: "btn btn-sm btn-primary" }, ["+ New Entry"]);
 
@@ -284,7 +365,7 @@ function buildAppShell(): {
       el("h1", { class: "brand-title" }, ["agy-recall Dashboard"]),
       subtitle,
     ]),
-    el("div", { class: "header-actions" }, [newBtn, refreshBtn]),
+    el("div", { class: "header-actions" }, [liveControl, newBtn, refreshBtn]),
   ]);
   root.appendChild(header);
 
@@ -690,6 +771,8 @@ function buildAppShell(): {
   return {
     root,
     subtitle,
+    liveDot,
+    liveSelect,
     refreshBtn,
     tabButtons,
     tabPanels,
@@ -889,6 +972,25 @@ function renderOverviewPanel(): HTMLElement {
 
   const t = state.telemetry;
   const b = state.baselineTokens;
+  const breakdown = t.savingsBreakdown ?? {
+    archiveHitCount: 0,
+    archiveSentTokens: 0,
+    archiveDistillationTokens: 0,
+    archiveRawBytes: 0,
+    blackboardHitCount: 0,
+    blackboardHitTokens: 0,
+  };
+  const archiveHitCount = breakdown.archiveHitCount ?? 0;
+  const archiveSentTokens = breakdown.archiveSentTokens ?? 0;
+  const archiveRawTokens = breakdown.archiveRawBytes > 0 ? Math.ceil(breakdown.archiveRawBytes / 4) : 0;
+  const totalHits = t.totalHits ?? archiveHitCount + breakdown.blackboardHitCount;
+  const todayHits = t.todayHits ?? 0;
+  const totalAvoidedTokens = t.totalSavedEstTokens ?? 0;
+  const todaySavedTokens = t.todaySavedEstTokens ?? 0;
+  const filterPct =
+    archiveRawTokens > 0
+      ? Math.round((breakdown.archiveDistillationTokens / archiveRawTokens) * 1000) / 10
+      : null;
 
   const latencySub =
     t.toolLatency.count > 0 || t.hookLatency.count > 0
@@ -897,6 +999,13 @@ function renderOverviewPanel(): HTMLElement {
 
   wrap.appendChild(
     el("div", { class: "kpi-grid" }, [
+      el("div", { class: "kpi-card is-savings" }, [
+        el("span", { class: "kpi-label" }, ["Local Memory Hits"]),
+        el("span", { class: "kpi-value" }, [fmtNum(totalHits)]),
+        el("span", { class: "kpi-sub" }, [
+          `~${fmtNum(totalAvoidedTokens)} tok avoided${filterPct !== null ? ` (${filterPct}% filtered)` : ""} · 24h: ${fmtNum(todayHits)} hits`,
+        ]),
+      ]),
       el("div", { class: "kpi-card" }, [
         el("span", { class: "kpi-label" }, ["Shared Entries"]),
         el("span", { class: "kpi-value" }, [fmtNum(state.totalEntries)]),
@@ -921,6 +1030,39 @@ function renderOverviewPanel(): HTMLElement {
       ]),
     ]),
   );
+
+  const savingsCard = el("div", { class: "card" }, [
+    el("div", { class: "card-header" }, [
+      el("h2", { class: "card-title" }, ["Local Memory Hits & Token Savings"]),
+      el("span", { class: "badge badge-ok" }, [
+        filterPct !== null ? `${filterPct}% filtered locally` : `${fmtNum(totalHits)} hit(s)`,
+      ]),
+    ]),
+    el("dl", { class: "kv-list" }, [
+      el("dt", {}, ["Archive hits (search_sessions / read_session)"]),
+      el("dd", {}, [`${fmtNum(archiveHitCount)} hit(s)`]),
+      el("dt", {}, ["Matched local transcripts (raw)"]),
+      el("dd", {}, [`${fmtBytes(breakdown.archiveRawBytes)} (~${fmtNum(archiveRawTokens)} tok)`]),
+      el("dt", {}, ["Distilled output sent to model"]),
+      el("dd", {}, [`~${fmtNum(archiveSentTokens)} tok`]),
+      el("dt", {}, ["Archive tokens kept off model"]),
+      el("dd", {}, [
+        `~${fmtNum(breakdown.archiveDistillationTokens)} tok${filterPct !== null ? ` (${filterPct}% reduction)` : ""}`,
+      ]),
+      el("dt", {}, ["Blackboard hits (SessionStart / board_read)"]),
+      el("dd", {}, [
+        `${fmtNum(breakdown.blackboardHitCount)} hit(s) (est. ~${fmtNum(breakdown.blackboardHitTokens)} tok)`,
+      ]),
+      el("dt", { style: "font-weight:600;color:var(--fg-primary);" }, ["Total tokens kept off model"]),
+      el("dd", { style: "font-weight:700;color:var(--fg-success);" }, [
+        `~${fmtNum(totalAvoidedTokens)} tok (24h: ~${fmtNum(todaySavedTokens)} tok)`,
+      ]),
+    ]),
+    el("div", { class: "card-meta" }, [
+      `Est. API value (at $1.25–$3.00 / 1M input tok): ${fmtUsd(totalAvoidedTokens, 1.25)} – ${fmtUsd(totalAvoidedTokens, 3.0)}`,
+    ]),
+  ]);
+  wrap.appendChild(savingsCard);
 
   const overheadCard = el("div", { class: "card" }, [
     el("div", { class: "card-header" }, [
@@ -1512,9 +1654,50 @@ function renderAll(): void {
   ui.tabPanels.get("archive")!.replaceChildren(renderArchivePanel());
 }
 
-async function refreshState(): Promise<void> {
-  isBusy = true;
-  renderAll();
+function isUserEditingInPanel(): boolean {
+  const active = document.activeElement;
+  if (!active || !(active instanceof HTMLElement)) return false;
+  const tag = active.tagName;
+  if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
+  return Boolean(active.closest('section[role="tabpanel"]'));
+}
+
+function hasOpenDialog(): boolean {
+  return (
+    ui.entryDialog.open ||
+    ui.deleteDialog.open ||
+    ui.clearDialog.open ||
+    ui.pruneDialog.open ||
+    ui.renameDialog.open ||
+    ui.inspectorDialog.open
+  );
+}
+
+function syncLiveTimer(): void {
+  if (liveTimerId !== null) {
+    window.clearInterval(liveTimerId);
+    liveTimerId = null;
+  }
+  ui.liveDot.classList.toggle("is-active", liveIntervalMs > 0);
+  if (liveIntervalMs > 0) {
+    liveTimerId = window.setInterval(() => {
+      if (document.hidden || isBusy || isSilentRefreshing || hasOpenDialog() || isUserEditingInPanel()) {
+        return;
+      }
+      void refreshState({ silent: true });
+    }, liveIntervalMs);
+  }
+}
+
+async function refreshState(opts: { silent?: boolean } = {}): Promise<void> {
+  const silent = Boolean(opts.silent);
+  if (silent) {
+    if (isSilentRefreshing || isBusy) return;
+    isSilentRefreshing = true;
+  } else {
+    isBusy = true;
+    renderAll();
+  }
   try {
     const res = await app.callServerTool({
       name: "dashboard_get_state",
@@ -1523,17 +1706,32 @@ async function refreshState(): Promise<void> {
     const sc = res.structuredContent as DashboardStateView | undefined;
     if (sc) {
       state = sc;
-      statusBanner = null;
-    } else if (res.isError) {
+      if (!silent) statusBanner = null;
+    } else if (!silent && res.isError) {
       setBanner("err", "Failed to refresh dashboard state.");
     }
   } catch (err) {
-    setBanner("err", err instanceof Error ? err.message : String(err));
+    if (!silent) {
+      setBanner("err", err instanceof Error ? err.message : String(err));
+    }
   } finally {
-    isBusy = false;
-    renderAll();
+    if (silent) {
+      isSilentRefreshing = false;
+      if (!hasOpenDialog() && !isUserEditingInPanel()) {
+        renderAll();
+      }
+    } else {
+      isBusy = false;
+      renderAll();
+    }
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && liveIntervalMs > 0 && !isBusy && !hasOpenDialog() && !isUserEditingInPanel()) {
+    void refreshState({ silent: true });
+  }
+});
 
 function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
@@ -1569,6 +1767,7 @@ async function init(): Promise<void> {
   if (!state) {
     await refreshState();
   }
+  syncLiveTimer();
 }
 
 init().catch((err) => {

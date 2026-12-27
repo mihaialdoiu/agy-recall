@@ -4,7 +4,7 @@ import { collectDashboardState, DASHBOARD_RESOURCE_URI, saveScopeLabel } from ".
 import { formatScopeKey, parseExplicitScopeKey } from "./scope.js";
 import { searchSessionsResult } from "./search.js";
 import { readSessionResult, resolveConversationContext } from "./store.js";
-import { clearTelemetryEvents, estimateTokens, recordTelemetryEvent } from "./telemetry.js";
+import { BLACKBOARD_HIT_SAVED_TOKENS, clearTelemetryEvents, estimateTokens, recordTelemetryEvent } from "./telemetry.js";
 import type { BoardSourceRef, ScopeKey, ToolResult } from "./types.js";
 
 export interface McpToolAnnotations {
@@ -394,6 +394,19 @@ function recordToolTelemetry(
 ): ToolResult {
   const durationMs = Math.round((performance.now() - t0) * 10) / 10;
   const bytes = Buffer.byteLength(result.text, "utf8");
+  const estTokens = estimateTokens(bytes);
+  const rawBytes = result.rawBytes && result.rawBytes > 0 ? result.rawBytes : undefined;
+  let savedEstTokens = 0;
+  if (!result.isError && rawBytes !== undefined) {
+    savedEstTokens = Math.max(0, estimateTokens(rawBytes) - estTokens);
+  } else if (
+    !result.isError &&
+    name === "board_read" &&
+    bytes > 120 &&
+    !result.text.includes("No active entries")
+  ) {
+    savedEstTokens = BLACKBOARD_HIT_SAVED_TOKENS;
+  }
   const incomplete = result.text.includes("INCOMPLETE SCAN");
   recordTelemetryEvent(
     {
@@ -403,7 +416,9 @@ function recordToolTelemetry(
       scope,
       durationMs,
       bytes,
-      estTokens: estimateTokens(bytes),
+      estTokens,
+      ...(rawBytes !== undefined ? { rawBytes } : {}),
+      savedEstTokens,
       isError: result.isError,
       ...(incomplete ? { incomplete: true } : {}),
       ...(queryPreview ? { queryPreview: queryPreview.slice(0, 80) } : {}),
