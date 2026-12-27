@@ -95,6 +95,8 @@ interface TelemetryEventView {
 }
 
 interface SavingsBreakdownView {
+  archiveHitCount?: number;
+  archiveSentTokens?: number;
   archiveDistillationTokens: number;
   archiveRawBytes: number;
   blackboardHitCount: number;
@@ -146,6 +148,8 @@ interface DashboardStateView {
     todayEstTokens: number;
     totalSavedEstTokens?: number;
     todaySavedEstTokens?: number;
+    totalHits?: number;
+    todayHits?: number;
     totalRawBytes?: number;
     savingsBreakdown?: SavingsBreakdownView;
     hookLatency: LatencyStatsView;
@@ -180,23 +184,13 @@ const TAB_DEFS: Array<{ id: TabId; label: string }> = [
   { id: "archive", label: "Archive & Search" },
 ];
 
-const BLACKBOARD_HIT_SAVED_TOKENS = 2000;
 const LIVE_INTERVAL_KEY = "agy-recall:live-ms";
-const RATE_STORAGE_KEY = "agy-recall:rate-per-1m";
 
 const LIVE_INTERVAL_OPTIONS: Array<{ ms: number; label: string }> = [
   { ms: 5000, label: "Live: 5s" },
   { ms: 10000, label: "Live: 10s" },
   { ms: 30000, label: "Live: 30s" },
   { ms: 0, label: "Live: Off" },
-];
-
-const PRICING_PRESETS: Array<{ label: string; ratePer1M: number }> = [
-  { label: "Claude Sonnet ($3.00 / 1M)", ratePer1M: 3.0 },
-  { label: "Gemini 2.5 Pro ($1.25 / 1M)", ratePer1M: 1.25 },
-  { label: "Gemini 2.5 Flash ($0.30 / 1M)", ratePer1M: 0.3 },
-  { label: "GPT-5 ($1.25 / 1M)", ratePer1M: 1.25 },
-  { label: "Claude Opus ($15.00 / 1M)", ratePer1M: 15.0 },
 ];
 
 function readStorageNumber(key: string, fallback: number): number {
@@ -230,10 +224,6 @@ let currentConversationId = "";
 let liveIntervalMs = readStorageNumber(LIVE_INTERVAL_KEY, 10000);
 if (!LIVE_INTERVAL_OPTIONS.some((o) => o.ms === liveIntervalMs)) {
   liveIntervalMs = 10000;
-}
-let selectedRatePer1M = readStorageNumber(RATE_STORAGE_KEY, 3.0);
-if (!PRICING_PRESETS.some((p) => p.ratePer1M === selectedRatePer1M)) {
-  selectedRatePer1M = 3.0;
 }
 let liveTimerId: number | null = null;
 
@@ -982,19 +972,25 @@ function renderOverviewPanel(): HTMLElement {
 
   const t = state.telemetry;
   const b = state.baselineTokens;
-  const loggedTurns = t.hookCount + t.toolCount;
-  const rawSavedTokens = t.totalSavedEstTokens ?? 0;
-  const todaySavedTokens = t.todaySavedEstTokens ?? 0;
-  const lazyCumulativeTokens = b.lazySavedEstTokens * loggedTurns;
-  const totalSavedTokens = rawSavedTokens + lazyCumulativeTokens;
-  const netSavedTokens = Math.max(0, totalSavedTokens - t.totalEstTokens);
   const breakdown = t.savingsBreakdown ?? {
+    archiveHitCount: 0,
+    archiveSentTokens: 0,
     archiveDistillationTokens: 0,
     archiveRawBytes: 0,
     blackboardHitCount: 0,
     blackboardHitTokens: 0,
   };
-  const rate = selectedRatePer1M;
+  const archiveHitCount = breakdown.archiveHitCount ?? 0;
+  const archiveSentTokens = breakdown.archiveSentTokens ?? 0;
+  const archiveRawTokens = breakdown.archiveRawBytes > 0 ? Math.ceil(breakdown.archiveRawBytes / 4) : 0;
+  const totalHits = t.totalHits ?? archiveHitCount + breakdown.blackboardHitCount;
+  const todayHits = t.todayHits ?? 0;
+  const totalAvoidedTokens = t.totalSavedEstTokens ?? 0;
+  const todaySavedTokens = t.todaySavedEstTokens ?? 0;
+  const filterPct =
+    archiveRawTokens > 0
+      ? Math.round((breakdown.archiveDistillationTokens / archiveRawTokens) * 1000) / 10
+      : null;
 
   const latencySub =
     t.toolLatency.count > 0 || t.hookLatency.count > 0
@@ -1004,10 +1000,10 @@ function renderOverviewPanel(): HTMLElement {
   wrap.appendChild(
     el("div", { class: "kpi-grid" }, [
       el("div", { class: "kpi-card is-savings" }, [
-        el("span", { class: "kpi-label" }, ["Est. Money & Tokens Saved"]),
-        el("span", { class: "kpi-value" }, [fmtUsd(totalSavedTokens, rate)]),
+        el("span", { class: "kpi-label" }, ["Local Memory Hits"]),
+        el("span", { class: "kpi-value" }, [fmtNum(totalHits)]),
         el("span", { class: "kpi-sub" }, [
-          `~${fmtNum(totalSavedTokens)} tok saved · 24h: ~${fmtNum(todaySavedTokens)} (${fmtUsd(todaySavedTokens, rate)})`,
+          `~${fmtNum(totalAvoidedTokens)} tok avoided${filterPct !== null ? ` (${filterPct}% filtered)` : ""} · 24h: ${fmtNum(todayHits)} hits`,
         ]),
       ]),
       el("div", { class: "kpi-card" }, [
@@ -1030,64 +1026,40 @@ function renderOverviewPanel(): HTMLElement {
       el("div", { class: "kpi-card" }, [
         el("span", { class: "kpi-label" }, ["Est. Token Spend (24h)"]),
         el("span", { class: "kpi-value" }, [`~${fmtNum(t.todayEstTokens)}`]),
-        el("span", { class: "kpi-sub" }, [
-          `Total: ~${fmtNum(t.totalEstTokens)} tok (${fmtUsd(t.totalEstTokens, rate)})`,
-        ]),
+        el("span", { class: "kpi-sub" }, [`Total logged: ~${fmtNum(t.totalEstTokens)} tok`]),
       ]),
     ]),
   );
-
-  const pricingSelect = el(
-    "select",
-    {
-      class: "select",
-      "aria-label": "Pricing rate preset",
-    },
-    PRICING_PRESETS.map((p) =>
-      el("option", { value: String(p.ratePer1M), selected: p.ratePer1M === rate }, [p.label]),
-    ),
-  );
-  pricingSelect.addEventListener("change", () => {
-    const nextRate = Number(pricingSelect.value);
-    if (Number.isFinite(nextRate) && nextRate > 0) {
-      selectedRatePer1M = nextRate;
-      writeStorageNumber(RATE_STORAGE_KEY, selectedRatePer1M);
-      ui.tabPanels.get("overview")!.replaceChildren(renderOverviewPanel());
-    }
-  });
 
   const savingsCard = el("div", { class: "card" }, [
     el("div", { class: "card-header" }, [
-      el("h2", { class: "card-title" }, ["Local Memory Savings & ROI"]),
-      pricingSelect,
+      el("h2", { class: "card-title" }, ["Local Memory Hits & Token Savings"]),
+      el("span", { class: "badge badge-ok" }, [
+        filterPct !== null ? `${filterPct}% filtered locally` : `${fmtNum(totalHits)} hit(s)`,
+      ]),
     ]),
     el("dl", { class: "kv-list" }, [
-      el("dt", {}, [
-        `Archive distillation (search/read · ${fmtBytes(breakdown.archiveRawBytes)} filtered locally)`,
-      ]),
+      el("dt", {}, ["Archive hits (search_sessions / read_session)"]),
+      el("dd", {}, [`${fmtNum(archiveHitCount)} hit(s)`]),
+      el("dt", {}, ["Matched local transcripts (raw)"]),
+      el("dd", {}, [`${fmtBytes(breakdown.archiveRawBytes)} (~${fmtNum(archiveRawTokens)} tok)`]),
+      el("dt", {}, ["Distilled output sent to model"]),
+      el("dd", {}, [`~${fmtNum(archiveSentTokens)} tok`]),
+      el("dt", {}, ["Archive tokens kept off model"]),
       el("dd", {}, [
-        `~${fmtNum(breakdown.archiveDistillationTokens)} tok (${fmtUsd(breakdown.archiveDistillationTokens, rate)})`,
+        `~${fmtNum(breakdown.archiveDistillationTokens)} tok${filterPct !== null ? ` (${filterPct}% reduction)` : ""}`,
       ]),
-      el("dt", {}, [
-        `Blackboard hits (${fmtNum(breakdown.blackboardHitCount)} hit(s) × ~${fmtNum(BLACKBOARD_HIT_SAVED_TOKENS)} tok)`,
-      ]),
+      el("dt", {}, ["Blackboard hits (SessionStart / board_read)"]),
       el("dd", {}, [
-        `~${fmtNum(breakdown.blackboardHitTokens)} tok (${fmtUsd(breakdown.blackboardHitTokens, rate)})`,
+        `${fmtNum(breakdown.blackboardHitCount)} hit(s) (est. ~${fmtNum(breakdown.blackboardHitTokens)} tok)`,
       ]),
-      el("dt", {}, [
-        `Lazy MCP schemas (${fmtNum(loggedTurns)} logged turn(s) × ~${fmtNum(b.lazySavedEstTokens)} tok)`,
-      ]),
-      el("dd", {}, [
-        `~${fmtNum(lazyCumulativeTokens)} tok (${fmtUsd(lazyCumulativeTokens, rate)})`,
-      ]),
-      el("dt", {}, ["Local memory token spend"]),
-      el("dd", {}, [
-        `~${fmtNum(t.totalEstTokens)} tok (${fmtUsd(t.totalEstTokens, rate)})`,
-      ]),
-      el("dt", { style: "font-weight:600;color:var(--fg-primary);" }, ["Net tokens / cost saved"]),
+      el("dt", { style: "font-weight:600;color:var(--fg-primary);" }, ["Total tokens kept off model"]),
       el("dd", { style: "font-weight:700;color:var(--fg-success);" }, [
-        `~${fmtNum(netSavedTokens)} tok (${fmtUsd(netSavedTokens, rate)})`,
+        `~${fmtNum(totalAvoidedTokens)} tok (24h: ~${fmtNum(todaySavedTokens)} tok)`,
       ]),
+    ]),
+    el("div", { class: "card-meta" }, [
+      `Est. API value (at $1.25–$3.00 / 1M input tok): ${fmtUsd(totalAvoidedTokens, 1.25)} – ${fmtUsd(totalAvoidedTokens, 3.0)}`,
     ]),
   ]);
   wrap.appendChild(savingsCard);

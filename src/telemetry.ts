@@ -42,6 +42,8 @@ export interface ToolTelemetrySummary {
 }
 
 export interface SavingsBreakdown {
+  archiveHitCount: number;
+  archiveSentTokens: number;
   archiveDistillationTokens: number;
   archiveRawBytes: number;
   blackboardHitCount: number;
@@ -67,6 +69,8 @@ export interface TelemetrySummary {
   todayEstTokens: number;
   totalSavedEstTokens: number;
   todaySavedEstTokens: number;
+  totalHits: number;
+  todayHits: number;
   totalRawBytes: number;
   savingsBreakdown: SavingsBreakdown;
   hookLatency: LatencyStats;
@@ -253,7 +257,11 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
   let todayEstTokens = 0;
   let totalSavedEstTokens = 0;
   let todaySavedEstTokens = 0;
+  let totalHits = 0;
+  let todayHits = 0;
   let totalRawBytes = 0;
+  let archiveHitCount = 0;
+  let archiveSentTokens = 0;
   let archiveDistillationTokens = 0;
   let archiveRawBytes = 0;
   let blackboardHitCount = 0;
@@ -273,30 +281,46 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
       toolEstTokens += ev.estTokens;
     }
 
+    const isArchiveHit =
+      !ev.isError &&
+      (ev.name === "search_sessions" || ev.name === "read_session") &&
+      typeof ev.rawBytes === "number" &&
+      ev.rawBytes > 0;
+    if (isArchiveHit) {
+      archiveHitCount += 1;
+      archiveSentTokens += ev.estTokens;
+    }
+
     if (typeof ev.rawBytes === "number" && ev.rawBytes > 0) {
       totalRawBytes += ev.rawBytes;
       archiveRawBytes += ev.rawBytes;
     }
 
     let saved = 0;
+    let isBlackboardHit = false;
     if (typeof ev.savedEstTokens === "number" && ev.savedEstTokens >= 0) {
       saved = ev.savedEstTokens;
       if (ev.name === "search_sessions" || ev.name === "read_session") {
         archiveDistillationTokens += saved;
       } else if ((ev.name === "SessionStart" || ev.name === "board_read") && saved > 0) {
+        isBlackboardHit = true;
         blackboardHitCount += 1;
         blackboardHitTokens += saved;
       }
     } else if (ev.name === "SessionStart" && !ev.isError && (ev.entryCount ?? 0) > 0) {
       saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
       blackboardHitCount += 1;
       blackboardHitTokens += saved;
     } else if (ev.name === "board_read" && !ev.isError && ev.bytes > 120) {
       saved = BLACKBOARD_HIT_SAVED_TOKENS;
+      isBlackboardHit = true;
       blackboardHitCount += 1;
       blackboardHitTokens += saved;
     }
 
+    const isHit = isArchiveHit || isBlackboardHit;
+    if (isHit) totalHits += 1;
     totalSavedEstTokens += saved;
 
     const bucket = toolBuckets.get(ev.name) || { durations: [], totalEstTokens: 0, errors: 0 };
@@ -309,6 +333,7 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     if (!Number.isNaN(parsedTs) && parsedTs >= cutoff24h) {
       todayEstTokens += ev.estTokens;
       todaySavedEstTokens += saved;
+      if (isHit) todayHits += 1;
     }
 
     const dateKey = ev.ts.slice(0, 10);
@@ -353,8 +378,12 @@ export function summarizeTelemetry(events: TelemetryEvent[], now = Date.now()): 
     todayEstTokens,
     totalSavedEstTokens,
     todaySavedEstTokens,
+    totalHits,
+    todayHits,
     totalRawBytes,
     savingsBreakdown: {
+      archiveHitCount,
+      archiveSentTokens,
       archiveDistillationTokens,
       archiveRawBytes,
       blackboardHitCount,

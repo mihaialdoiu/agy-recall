@@ -780,6 +780,10 @@ test("telemetry summarizes savings for new and legacy events and records rawByte
     const events = readTelemetryEvents(tmpDir, 50);
     const summary = summarizeTelemetry(events, now);
     assert.equal(summary.totalRawBytes, 48_000);
+    assert.equal(summary.totalHits, 4);
+    assert.equal(summary.todayHits, 3);
+    assert.equal(summary.savingsBreakdown.archiveHitCount, 2);
+    assert.equal(summary.savingsBreakdown.archiveSentTokens, 300);
     assert.equal(summary.savingsBreakdown.archiveRawBytes, 48_000);
     assert.equal(summary.savingsBreakdown.archiveDistillationTokens, 11_700);
     assert.equal(summary.savingsBreakdown.blackboardHitCount, 2);
