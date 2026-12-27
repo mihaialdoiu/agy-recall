@@ -3849,11 +3849,11 @@ function loadDismissedPlaybooks(boardsHome = "") {
     return /* @__PURE__ */ new Set();
   }
 }
-function dismissPlaybookCandidate(candidateId, boardsHome = "") {
-  const cleaned = String(candidateId || "").trim();
+function dismissPlaybookCandidates(candidateIds, boardsHome = "") {
   const dismissed = loadDismissedPlaybooks(boardsHome);
-  if (!cleaned) return dismissed;
-  dismissed.add(cleaned);
+  const valid = candidateIds.map((id) => String(id || "").trim()).filter(Boolean);
+  if (valid.length === 0) return dismissed;
+  for (const id of valid) dismissed.add(id);
   const filePath = getDismissedPath(boardsHome);
   const dir = path7.dirname(filePath);
   fs7.mkdirSync(dir, { recursive: true, mode: 448 });
@@ -5679,7 +5679,7 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "dashboard_dismiss_playbook",
-    description: "App-only: dismiss a mined playbook candidate so it does not reappear in Suggestions.",
+    description: "App-only: dismiss one or more mined playbook candidates so they do not reappear in Suggestions.",
     annotations: {
       title: "Dashboard Dismiss Playbook",
       readOnlyHint: false,
@@ -5691,9 +5691,9 @@ var TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        candidateId: { type: "string", minLength: 1 }
-      },
-      required: ["candidateId"]
+        candidateId: { type: "string", minLength: 1 },
+        candidateIds: { type: "array", items: { type: "string", minLength: 1 } }
+      }
     }
   }
 ];
@@ -6116,9 +6116,18 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
       };
     }
     case "dashboard_dismiss_playbook": {
-      const candidateId = asString(args.candidateId).trim();
-      if (!candidateId) {
-        const msg2 = "Error: candidateId is required.";
+      const ids = [];
+      if (Array.isArray(args.candidateIds)) {
+        for (const item of args.candidateIds) {
+          const id = asString(item).trim();
+          if (id) ids.push(id);
+        }
+      }
+      const singleId = asString(args.candidateId).trim();
+      if (singleId) ids.push(singleId);
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        const msg2 = "Error: candidateId or candidateIds is required.";
         const state2 = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
         return {
           text: msg2,
@@ -6126,9 +6135,9 @@ function executeToolResult(name, rawArgs = {}, opts = {}) {
           structuredContent: { ok: false, message: msg2, state: state2 }
         };
       }
-      dismissPlaybookCandidate(candidateId, boardsHome);
+      dismissPlaybookCandidates(uniqueIds, boardsHome);
       const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
-      const msg = `Dismissed playbook candidate "${candidateId}".`;
+      const msg = `Dismissed ${uniqueIds.length} playbook candidate(s).`;
       return {
         text: msg,
         isError: false,

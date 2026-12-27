@@ -44,11 +44,11 @@ export function loadDismissedPlaybooks(boardsHome = ""): Set<string> {
   }
 }
 
-export function dismissPlaybookCandidate(candidateId: string, boardsHome = ""): Set<string> {
-  const cleaned = String(candidateId || "").trim();
+export function dismissPlaybookCandidates(candidateIds: string[], boardsHome = ""): Set<string> {
   const dismissed = loadDismissedPlaybooks(boardsHome);
-  if (!cleaned) return dismissed;
-  dismissed.add(cleaned);
+  const valid = candidateIds.map((id) => String(id || "").trim()).filter(Boolean);
+  if (valid.length === 0) return dismissed;
+  for (const id of valid) dismissed.add(id);
 
   const filePath = getDismissedPath(boardsHome);
   const dir = path.dirname(filePath);
@@ -78,6 +78,10 @@ export function dismissPlaybookCandidate(candidateId: string, boardsHome = ""): 
     throw err;
   }
   return dismissed;
+}
+
+export function dismissPlaybookCandidate(candidateId: string, boardsHome = ""): Set<string> {
+  return dismissPlaybookCandidates([candidateId], boardsHome);
 }
 
 function normalizeErrorSignature(snippet: string): string {

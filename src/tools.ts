@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { boardPostResult, boardReadResult, pruneExpiredBoardEntries } from "./board.js";
 import { collectDashboardState, DASHBOARD_RESOURCE_URI, saveScopeLabel } from "./dashboard.js";
-import { dismissPlaybookCandidate } from "./playbooks.js";
+import { dismissPlaybookCandidates } from "./playbooks.js";
 import { formatScopeKey, parseExplicitScopeKey } from "./scope.js";
 import { searchSessionsResult } from "./search.js";
 import { readSessionResult, resolveConversationContext } from "./store.js";
@@ -302,7 +302,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "dashboard_dismiss_playbook",
-    description: "App-only: dismiss a mined playbook candidate so it does not reappear in Suggestions.",
+    description: "App-only: dismiss one or more mined playbook candidates so they do not reappear in Suggestions.",
     annotations: {
       title: "Dashboard Dismiss Playbook",
       readOnlyHint: false,
@@ -315,8 +315,8 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       properties: {
         candidateId: { type: "string", minLength: 1 },
+        candidateIds: { type: "array", items: { type: "string", minLength: 1 } },
       },
-      required: ["candidateId"],
     },
   },
 ];
@@ -793,9 +793,18 @@ export function executeToolResult(
       };
     }
     case "dashboard_dismiss_playbook": {
-      const candidateId = asString(args.candidateId).trim();
-      if (!candidateId) {
-        const msg = "Error: candidateId is required.";
+      const ids: string[] = [];
+      if (Array.isArray(args.candidateIds)) {
+        for (const item of args.candidateIds) {
+          const id = asString(item).trim();
+          if (id) ids.push(id);
+        }
+      }
+      const singleId = asString(args.candidateId).trim();
+      if (singleId) ids.push(singleId);
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        const msg = "Error: candidateId or candidateIds is required.";
         const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
         return {
           text: msg,
@@ -803,9 +812,9 @@ export function executeToolResult(
           structuredContent: { ok: false, message: msg, state },
         };
       }
-      dismissPlaybookCandidate(candidateId, boardsHome);
+      dismissPlaybookCandidates(uniqueIds, boardsHome);
       const state = collectDashboardState({ dataDir, boardsHome }, TOOL_DEFINITIONS);
-      const msg = `Dismissed playbook candidate "${candidateId}".`;
+      const msg = `Dismissed ${uniqueIds.length} playbook candidate(s).`;
       return {
         text: msg,
         isError: false,

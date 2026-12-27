@@ -1686,6 +1686,31 @@ function renderPlaybooksPanel(): HTMLElement {
   const pb = state.playbooks ?? { saved: [], candidates: [], dismissedCount: 0 };
 
   // Suggested Playbooks (mined from Failure -> Edits -> Passing Rerun)
+  const dismissAllBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm",
+    disabled: pb.candidates.length === 0,
+  }, ["Dismiss All"]);
+  dismissAllBtn.addEventListener("click", async () => {
+    const ids = pb.candidates.map((c) => c.id);
+    if (ids.length === 0) return;
+    dismissAllBtn.disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "dashboard_dismiss_playbook",
+        arguments: { candidateIds: ids },
+      });
+      const sc = res.structuredContent as { ok?: boolean; message?: string; state?: DashboardStateView } | undefined;
+      if (sc?.state) state = sc.state;
+      setBanner(res.isError || sc?.ok === false ? "err" : "ok", sc?.message || `Dismissed ${ids.length} candidate(s).`);
+      renderAll();
+    } catch (err) {
+      setBanner("err", err instanceof Error ? err.message : String(err));
+      dismissAllBtn.disabled = false;
+      renderAll();
+    }
+  });
+
   const candCard = el("div", { class: "card" }, [
     el("div", { class: "card-header" }, [
       el("div", {}, [
@@ -1694,7 +1719,10 @@ function renderPlaybooksPanel(): HTMLElement {
           `Verified failure → edits → exit-0 rerun patterns${pb.dismissedCount > 0 ? ` · ${pb.dismissedCount} dismissed` : ""}`,
         ]),
       ]),
-      el("span", { class: "badge badge-info" }, [`${pb.candidates.length} candidate(s)`]),
+      el("div", { class: "header-actions" }, [
+        el("span", { class: "badge badge-info" }, [`${pb.candidates.length} candidate(s)`]),
+        dismissAllBtn,
+      ]),
     ]),
   ]);
 

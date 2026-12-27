@@ -929,19 +929,18 @@ test("playbooks miner extracts verified failure->edit->pass candidates, supports
     assert.ok(cand.editedFiles.includes("app.ts"), `expected app.ts in ${JSON.stringify(cand.editedFiles)}`);
     assert.match(cand.suggestedKey, /^playbook-[a-z0-9._-]+$/);
 
-    // Dismissing hides the candidate and increments dismissedCount
+    // Batch dismissing via candidateIds hides all specified candidates and increments dismissedCount
     const dismissed = executeToolResult(
       "dashboard_dismiss_playbook",
-      { candidateId: cand.id },
+      { candidateIds: [cand.id, "extra-batch-id"] },
       { dataDir, boardsHome },
     );
     assert.equal(dismissed.isError, false);
     const dsc = dismissed.structuredContent as {
-      playbooks?: unknown;
       state: { playbooks: { candidates: unknown[]; dismissedCount: number } };
     };
     assert.equal(dsc.state.playbooks.candidates.length, 0);
-    assert.equal(dsc.state.playbooks.dismissedCount, 1);
+    assert.equal(dsc.state.playbooks.dismissedCount, 2);
 
     // Saving a playbook-* entry surfaces it in state.playbooks.saved
     const saved = executeToolResult(
